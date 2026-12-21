@@ -1,0 +1,68 @@
+# gitleaks configuration. The default rules stay on; what is listed here is only what has been looked at
+# and is not a secret. Each entry names a file AND the rule that fires there, so a different rule, or
+# a different file, is still reported. Nothing here is keyed on a line number: a line number moves
+# whenever the file is edited, and an entry that moved either hides nothing or stops hiding what it
+# was written for (`.gitleaksignore` entries keyed on path and line went stale that way).
+#
+# Check after editing:  gitleaks dir . --redact   and   gitleaks git --redact
+# `.gitleaksignore` still holds the entries that are pinned to one commit, which do not drift.
+
+title = "ClaudeRipple"
+
+[extend]
+useDefault = true
+
+# --- the upstream client's own public credential ------------------------------------------------
+# Antigravity's OAuth client secret is published with the client itself (confirmed by the developer,
+# 2026-12-19). Allowed only as the `clientSecret:` assignment in this file, matched on the line, so any
+# other key added to it is still reported.
+[[allowlists]]
+description = "Antigravity's public OAuth client secret"
+condition = "AND"
+paths = ['''packages/router/src/providers/google/antigravity\.ts$''']
+targetRules = ["generic-api-key"]
+regexTarget = "line"
+regexes = ['''clientSecret\s*:\s*"''']
+
+# --- test fixtures: made-up credentials the tests feed to the code that must redact them ----------
+[[allowlists]]
+description = "fixture commands with fake bearer tokens"
+condition = "AND"
+paths = ['''packages/remote/test/activity\.test\.ts$''']
+targetRules = ["curl-auth-header"]
+
+[[allowlists]]
+description = "fixture commands with fake keys, users and an AWS-shaped id"
+condition = "AND"
+paths = ['''packages/remote/test/push-approval-body\.test\.ts$''']
+targetRules = ["curl-auth-header", "curl-auth-user", "aws-access-token", "generic-api-key"]
+
+[[allowlists]]
+description = "a fake beta-header value"
+condition = "AND"
+paths = ['''packages/router/test/anthropic-account-proxy\.test\.ts$''']
+targetRules = ["generic-api-key"]
+
+[[allowlists]]
+description = "a key-file name (id_ed25519.pub) read as a key"
+condition = "AND"
+paths = ['''packages/router/test/antigravity-links\.test\.ts$''']
+targetRules = ["generic-api-key"]
+
+[[allowlists]]
+description = "a WebSocket handshake key"
+condition = "AND"
+paths = ['''packages/router/test/ingress-chatgpt\.test\.ts$''']
+targetRules = ["generic-api-key"]
+
+[[allowlists]]
+description = "a fake upstream error body naming a made-up key"
+condition = "AND"
+paths = ['''packages/router/test/proxy-headers\.test\.ts$''']
+targetRules = ["generic-api-key"]
+
+[[allowlists]]
+description = "a fake scope table and a made-up JWT"
+condition = "AND"
+paths = ['''packages/router/test/admin\.test\.ts$''']
+targetRules = ["generic-api-key", "jwt"]
