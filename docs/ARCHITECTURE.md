@@ -249,10 +249,13 @@ makes the router answer the review itself for a turn a non-Anthropic provider pr
     call, and is marked `unsupported` when the unreadable start's own text names `tool_use`
     (it is then known to have been a call, whatever the `stop_reason` says).
   - A block start counts as unreadable when it is not a JSON object and is recognisably a
-    `content_block_start` (by its `event:` line or its `"type":"content_block_start"` text); a
-    multi-line `data:` start is read from its first line only, so it counts as unreadable too, which
-    errs on the safe side. A start whose JSON is valid but whose `content_block` is missing is not
-    counted.
+    `content_block_start` (by its `event:` line or its `"type":"content_block_start"` text). An
+    event's JSON may span several `data:` lines; they are joined with a newline as the SSE spec
+    says (2026-12-21: only the first line used to be read, so a pretty-printed `input_json_delta`
+    was dropped and the reviewer saw `{}` for a command, found by PBJ-2 on #210). A start whose JSON
+    is valid but whose `content_block` is missing is not counted. An `input_json_delta` that still
+    cannot be read marks every tool call of the response as cut off (`truncated`), so each is
+    answered `unavailable` and the CLI asks, never reviewed on an input that is known incomplete.
 - **Streams are forwarded as they come.** Only the closing `message_delta` and the frames after
   it wait for the review, then the delta is re-sent with `safeguard_results`. A non-streaming
   message is held whole, stamped, and sent with a corrected `content-length`. An error status, a
@@ -267,6 +270,10 @@ makes the router answer the review itself for a turn a non-Anthropic provider pr
 - **A client that goes away cancels the review.** The review calls carry an abort signal tied to the
   client's connection closing before the held tail is written: the running call is cut off and no
   stage 2 is started. The stamped tail still counts for a restart's drain until it is written or fails.
+  "Written" means the response has finished flushing to the socket (`finish`, or the connection
+  closing), not that `end()` returned: 2026-12-21, `end()` returns at once with the tail still queued
+  behind a slow client, and releasing there let a restart cut a stream short (measured: released at
+  151 ms, finished at 595 ms).
 - **The transcript is built from the newest message backwards** and stops once the 24,000-character
   budget is spent, so the cost does not grow with a long session's history.
 

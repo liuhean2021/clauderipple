@@ -352,6 +352,7 @@ export function stampResponse(response: http.ServerResponse, options: StamperOpt
   // count is those whose own text names `tool_use`, which are known to have been one.
   let unreadableStarts = 0;
   let unreadableToolStarts = 0;
+  let unreadableInputDelta = false;
 
   const decide = (status: number, headers: Pairs): Mode => {
     if (!options.active() || status !== 200) return "pass";
@@ -451,10 +452,13 @@ export function stampResponse(response: http.ServerResponse, options: StamperOpt
   };
 
   const frameData = (frame: string): Record<string, unknown> | undefined => {
-    const line = frame.split(/\r?\n/).find((entry) => entry.startsWith("data:"));
-    if (!line) return undefined;
+    // An event's data can span several `data:` lines; the SSE spec joins them with a newline (one
+    // space after the colon is not part of the value). Reading only the first line left a pretty-printed
+    // event unreadable, and a tool call's input then reached the reviewer as `{}`.
+    const lines = frame.split(/\r?\n/).filter((entry) => entry.startsWith("data:")).map((entry) => entry.slice(5).replace(/^ /, ""));
+    if (lines.length === 0) return undefined;
     try {
-      const parsed: unknown = JSON.parse(line.slice(5).trim());
+      const parsed: unknown = JSON.parse(lines.join("\n"));
       return isRecord(parsed) ? parsed : undefined;
     } catch {
       return undefined;
@@ -468,6 +472,10 @@ export function stampResponse(response: http.ServerResponse, options: StamperOpt
         unreadableStarts++;
         if (/"tool_use"/.test(frame)) unreadableToolStarts++;
       }
+      // A piece of a tool call's input that cannot be read leaves that input incomplete. Reviewing what
+      // was read as if it were the whole would hand the reviewer `{}` for a command, so every tool call
+      // of this response is treated as cut off and answered `unavailable`.
+      if (/input_json_delta/.test(frame)) unreadableInputDelta = true;
       return;
     }
     const index = typeof data.index === "number" ? data.index : -1;
@@ -510,7 +518,7 @@ export function stampResponse(response: http.ServerResponse, options: StamperOpt
 
   const streamedUses = (stopReason: string): ToolUse[] =>
     [...tools.entries()].map(([index, tool]) => {
-      const cut = stopReason === "max_tokens" && index === lastIndex;
+      const cut = unreadableInputDelta || (stopReason === "max_tokens" && index === lastIndex);
       if (cut) return { id: tool.id, name: tool.name, input: tool.input, truncated: true };
       if (!tool.partial) return { id: tool.id, name: tool.name, input: tool.input };
       try {
@@ -519,6 +527,24 @@ export function stampResponse(response: http.ServerResponse, options: StamperOpt
         return { id: tool.id, name: tool.name, input: tool.input, truncated: true };
       }
     });
+
+  /**
+   * Resolves once the response has been handed to the socket in full (or it is gone). `end()` returns
+   * as soon as it is called, with the tail possibly still queued behind a slow client; `track`'s
+   * release marks the point a restart's drain stops waiting, so it must come after this, not after `end()`.
+   */
+  const flushed = (target: http.ServerResponse): Promise<void> => new Promise((resolveP) => {
+    if (target.writableFinished || target.destroyed) { resolveP(); return; }
+    const done = (): void => {
+      target.off("finish", done);
+      target.off("close", done);
+      target.off("error", done);
+      resolveP();
+    };
+    target.once("finish", done);
+    target.once("close", done);
+    target.once("error", done);
+  });
 
   const finish = async (target: http.ServerResponse): Promise<void> => {
     if (finishing) return;
@@ -541,6 +567,7 @@ export function stampResponse(response: http.ServerResponse, options: StamperOpt
           Reflect.apply(target.writeHead, target, [held.status, ...held.rest, [...flat, "content-length", String(out.length)]]);
         }
         target.end(out);
+        await flushed(target);
         return;
       }
       if (buffer && !hold) {
@@ -556,9 +583,11 @@ export function stampResponse(response: http.ServerResponse, options: StamperOpt
         for (const frame of hold.frames) target.write(frame);
       }
       target.end();
+      await flushed(target);
     } catch (error) {
       options.warn(`safeguards: could not finish the response: ${(error as Error).message}`);
       if (!target.writableEnded) target.end();
+      await flushed(target);
     }
   };
 

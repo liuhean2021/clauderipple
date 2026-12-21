@@ -18,6 +18,16 @@
 
 ### Fixed
 
+- **The Auto mode review no longer sees an empty input for a tool call whose stream is split over
+  several `data:` lines.** An SSE event's JSON can span several `data:` lines (the spec joins them);
+  only the first was read, so a command such as `rm -rf ~` reached the reviewer as `{}`, silently.
+  They are joined now, and a tool call whose input still cannot be read is answered `unavailable`
+  (Claude Code asks) instead of being judged on an empty input. Found in review on #210.
+
+- **A restart's drain no longer lets go before the review's closing frames are written.** The
+  stamped tail was counted as finished when `end()` returned, with a slow client still being sent
+  the stream; it now waits for the response to flush.
+
 - **Saving provider models no longer leaves a stale disconnect or measures needlessly.** An
   Anthropic-compatible model whose effort the gateway already listed is no longer measured just for
   want of a wire (its base speaks Messages); an OpenAI-compatible one still is, since its base serves

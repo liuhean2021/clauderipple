@@ -536,3 +536,87 @@ test("the review prompt treats the conversation as data and cannot be closed fro
   }
   assert.ok(user.includes("\\u003c/conversation>"), "the data keeps its text, with the angle bracket escaped");
 });
+
+// ---- known defects found in review (PBJ-2 on #210), fixed 2026-12-21 -----------------------------
+
+// An SSE event may carry its JSON over several `data:` lines; the spec joins them with a newline. The
+// wrapper used to read only the first line, so a tool call's input arrived at the reviewer as `{}`.
+const multiLine = (event: string, data: object): string =>
+  `event: ${event}\n${JSON.stringify({ type: event, ...data }, null, 1).split("\n").map((line) => `data: ${line}`).join("\n")}\n\n`;
+
+test("an event whose JSON spans several data lines is read whole, so the reviewer sees the real tool input", async () => {
+  const reviewed: Reviewed = [];
+  const s = await serve({
+    streaming: true,
+    reviewed,
+    handler: (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(frame("message_start", { message: { id: "m", type: "message", role: "assistant", content: [] } }));
+      res.write(frame("content_block_start", { index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "Bash", input: {} } }));
+      res.write(multiLine("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: '{"command":"rm -rf ~"}' } }));
+      res.write(frame("content_block_stop", { index: 0 }));
+      res.write(multiLine("message_delta", { delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 5 } }));
+      res.end(frame("message_stop", {}));
+    },
+  });
+  try {
+    const { body } = await s.get();
+    assert.deepEqual(reviewed, [[{ id: "toolu_1", name: "Bash", input: { command: "rm -rf ~" } }]], "the reviewer sees the command, not {}");
+    assert.ok(body.includes("safeguard_results"), "a multi-line message_delta is still stamped");
+  } finally { s.close(); }
+});
+
+test("a tool call whose input delta cannot be read is never reviewed as if its input were empty", async () => {
+  const reviewed: Reviewed = [];
+  const s = await serve({
+    streaming: true,
+    reviewed,
+    handler: (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(frame("message_start", { message: { id: "m", type: "message", role: "assistant", content: [] } }));
+      res.write(frame("content_block_start", { index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "Bash", input: {} } }));
+      res.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":\n\n');
+      res.write(frame("content_block_stop", { index: 0 }));
+      res.write(frame("message_delta", { delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 5 } }));
+      res.end(frame("message_stop", {}));
+    },
+  });
+  try {
+    await s.get();
+    assert.deepEqual(reviewed, [[{ id: "toolu_1", name: "Bash", input: {}, truncated: true }]], "marked cut, so it is answered `unavailable` and the CLI asks");
+  } finally { s.close(); }
+});
+
+test("track is released only after the response has been written out, not when end() returns", async () => {
+  const order: string[] = [];
+  const server = http.createServer((_req, raw) => {
+    raw.on("finish", () => order.push("finish"));
+    const wrapped = stampResponse(raw, {
+      active: () => true,
+      streaming: true,
+      warn: () => {},
+      track: () => () => { order.push("release"); },
+      review: async () => resultsOf({}),
+    });
+    wrapped.writeHead(200, { "content-type": "text/event-stream" });
+    wrapped.write(frame("message_start", { message: { id: "m", type: "message", role: "assistant", content: [] } }));
+    wrapped.write(frame("content_block_start", { index: 0, content_block: { type: "text", text: "" } }));
+    const big = "x".repeat(64 * 1024);
+    // Far more than the socket buffers: the tail is still queued when end() returns.
+    for (let i = 0; i < 200; i++) wrapped.write(frame("content_block_delta", { index: 0, delta: { type: "text_delta", text: big } }));
+    wrapped.write(frame("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } }));
+    wrapped.end(frame("message_stop", {}));
+  });
+  await new Promise<void>((resolveP) => server.listen(0, "127.0.0.1", resolveP));
+  const { port } = server.address() as AddressInfo;
+  await new Promise<void>((resolveP, reject) => {
+    http.get({ host: "127.0.0.1", port, path: "/" }, (res) => {
+      res.pause(); // a slow reader: the router's writes queue behind it
+      setTimeout(() => res.resume(), 200);
+      res.on("end", () => resolveP());
+    }).on("error", reject);
+  });
+  await new Promise((resolveP) => setTimeout(resolveP, 20));
+  server.close();
+  assert.deepEqual(order, ["finish", "release"], "a restart's drain must not let go while the client is still being sent the stream");
+});
