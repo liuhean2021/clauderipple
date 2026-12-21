@@ -11,6 +11,12 @@
 
 ### Changed
 
+- **The Auto mode review switch now says when to use it.** A highlighted warning under the
+  classifier rows explains that `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` or `DISABLE_TELEMETRY` leaves routed
+  models without a server-side review, so every action asks; the switch lets the router review
+  instead, at the cost of sending the recent conversation to the review model. In all seven
+  languages.
+
 - **A hand-entered provider's connection test now reads the gateway's model list.** It fetches
   `{url}/v1/models` (Anthropic-compatible) or `{url}/models` (OpenAI-compatible) before the test
   request. A 401/403 on that guessed URL no longer decides the result: the test request does. A

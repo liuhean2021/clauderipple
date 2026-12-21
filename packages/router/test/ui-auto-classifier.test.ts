@@ -546,3 +546,29 @@ test("the review hint names a check target that cannot do the review", () => {
   assert.deepEqual(unsupported({ ...base, autoModeSafeguards: true, autoModeClassifier: { provider: "compat", model: "m" } }), []);
   assert.deepEqual(unsupported({ ...base, autoModeClassifier: luna }), [], "off means no hint");
 });
+
+// The switch says what it is for. A person who keeps CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC on
+// for privacy has no Claude Code fallback classifier, so every action that needs a check asks; this
+// switch is the way out that keeps that variable on. The note says so, and names the cost: the
+// recent conversation goes to the review model.
+test("the safeguards switch explains when to use it, in every language", () => {
+  const dictionary = loadI18n();
+  const locales = Object.keys(dictionary);
+  assert.ok(locales.length >= 7, "the dictionary lost a language");
+  for (const locale of locales) {
+    const text = dictionary[locale]!["classifier.safeguardsWhen"];
+    assert.ok(text, `${locale} has no classifier.safeguardsWhen`);
+    assert.match(text, /CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC/, `${locale} names the variable that makes the switch necessary`);
+    assert.match(text, /DISABLE_TELEMETRY/, `${locale} names the other variable with the same effect`);
+    assert.match(text, /2027/, `${locale} carries the date the official fallback ends`);
+    assert.ok(dictionary[locale]!["classifier.safeguardsWhenTitle"], `${locale} has no headline for the note`);
+  }
+  const html = fs.readFileSync(path.join(uiDir, "index.html"), "utf8");
+  // A warning box with a bold headline, not one more grey footer line: it is the one thing on that page
+  // that says the recent conversation leaves for another provider.
+  assert.match(
+    html,
+    /class="group-footer notice warn"[^>]*>\s*<strong data-i18n="classifier\.safeguardsWhenTitle"><\/strong>\s*<span data-i18n="classifier\.safeguardsWhen"><\/span>/,
+    "the page shows the note as a warning box under the classifier rows",
+  );
+});

@@ -209,6 +209,18 @@ Measured 2026-12-16 with a mock origin and CLI 2.1.347 in `--permission-mode aut
 `flagged`, `unavailable` and `{"type":"unsupported"}` all did not. The beta header and
 the `safeguards` field reach the router on every Auto-mode request.
 
+**When to turn it on (2026-12-21).** A person who keeps
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` or `DISABLE_TELEMETRY` set for privacy has feature-flag
+fetching off, and from CLI v2.1.282 such a session asks the server for the review by default
+(code.claude.com/docs/en/permission-modes, "Auto mode", read 2026-12-21). A routed provider
+cannot answer, so every action that needs a check asks. The switch is the way to keep those
+variables on: a live router with the variable set logged `SAFEGUARDS` reviews on Auto-mode
+turns. The alternative is to unset them and point `autoModeClassifier` at a trusted model. The
+cost of the switch is that the recent conversation goes to the review model the classifier rows
+name; a review that cannot finish still asks. The same page says that from 2027-02-16 a
+session without server-side review shows a prompt or a denial for actions Auto mode would
+check. The dashboard states this under the classifier rows (`classifier.safeguardsWhen`).
+
 `autoModeSafeguards: true` (Clients page, under "Auto mode classifier"; off by default)
 makes the router answer the review itself for a turn a non-Anthropic provider produced
 (`safeguards.ts`, wired in `proxy.ts` as a wrapper over the response):
