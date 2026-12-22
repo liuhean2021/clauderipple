@@ -561,14 +561,23 @@ test("the safeguards switch explains when to use it, in every language", () => {
     assert.match(text, /CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC/, `${locale} names the variable that makes the switch necessary`);
     assert.match(text, /DISABLE_TELEMETRY/, `${locale} names the other variable with the same effect`);
     assert.match(text, /2027/, `${locale} carries the date the official fallback ends`);
+    // Two separate reasons, not one: the privacy variables (today) and the end of the CLI's own fallback
+    // (2027-02-16, for every session on a routed model). Written as the privacy variables alone, the note
+    // told a person who had unset them that the switch was not for them.
+    assert.ok(text.includes("①") && text.includes("②"), `${locale} gives both reasons, numbered ① and ②`);
+    assert.ok(text.indexOf("②") > text.indexOf("①") && text.indexOf("2027") > text.indexOf("②"), `${locale} puts the 2027 date under reason ②`);
     assert.ok(dictionary[locale]!["classifier.safeguardsWhenTitle"], `${locale} has no headline for the note`);
+    // Read by someone who does not know how Auto mode works: when to open, when to leave it closed, the
+    // cost, and that the two model rows are a separate thing, each on a line of its own.
+    assert.ok(text.split("\n").length >= 5, `${locale} puts open / closed / cost / the model rows on separate lines`);
   }
   const html = fs.readFileSync(path.join(uiDir, "index.html"), "utf8");
   // A warning box with a bold headline, not one more grey footer line: it is the one thing on that page
   // that says the recent conversation leaves for another provider.
   assert.match(
     html,
-    /class="group-footer notice warn"[^>]*>\s*<strong data-i18n="classifier\.safeguardsWhenTitle"><\/strong>\s*<span data-i18n="classifier\.safeguardsWhen"><\/span>/,
+    /class="group-footer notice warn"[^>]*>\s*<strong data-i18n="classifier\.safeguardsWhenTitle"><\/strong>\s*<span class="lines" data-i18n="classifier\.safeguardsWhen"><\/span>/,
     "the page shows the note as a warning box under the classifier rows",
   );
+  assert.match(fs.readFileSync(path.join(uiDir, "style.css"), "utf8"), /\.notice \.lines \{ white-space: pre-line; \}/, "the line breaks in the note are shown");
 });

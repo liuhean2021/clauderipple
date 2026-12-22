@@ -877,6 +877,7 @@ label.check input { margin-top: 2px; }
 .notice { display: flex; flex-direction: column; gap: 3px; font-size: var(--fs-foot); line-height: 1.45; color: var(--label-2); }
 .notice strong { color: var(--warn); font-weight: 600; }
 .notice.warn { padding: 12px 14px; border-radius: 10px; background: color-mix(in srgb, var(--warn-dot) 10%, transparent); }
+.notice .lines { white-space: pre-line; }
 
 .empty-card { padding: 28px 16px; color: var(--label-2); text-align: center; font-size: var(--fs-sub); }
 

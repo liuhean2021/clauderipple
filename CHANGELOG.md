@@ -11,11 +11,17 @@
 
 ### Changed
 
-- **The Auto mode review switch now says when to use it.** A highlighted warning under the
-  classifier rows explains that `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` or `DISABLE_TELEMETRY` leaves routed
-  models without a server-side review, so every action asks; the switch lets the router review
-  instead, at the cost of sending the recent conversation to the review model. In all seven
-  languages.
+- **The Auto mode classifier texts are accurate about what is checked and where it is sent.** Not every
+  action is checked (reads and most edits inside the project run without one); the two model rows apply
+  to every session's separate check requests, official-model sessions included, and send the messages,
+  CLAUDE.md and tool calls to the chosen provider; Anthropic ends those separate requests on 2027-02-16.
+
+- **The Auto mode review switch now says, in plain words, what it does and when to use it.** The
+  switch text explains the safety check Auto mode runs and why a routed model lacks it. A highlighted
+  warning under it lists, one per line: when to turn it on (frequent confirmations on another provider's
+  model, or still using one after 2027-02-16), when to leave it off, the cost (the recent conversation
+  goes to the review model), how to check it works, and that the two model rows are a separate thing
+  that also applies with the switch off. In all seven languages.
 
 - **A hand-entered provider's connection test now reads the gateway's model list.** It fetches
   `{url}/v1/models` (Anthropic-compatible) or `{url}/models` (OpenAI-compatible) before the test

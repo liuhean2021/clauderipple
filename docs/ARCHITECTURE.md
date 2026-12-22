@@ -209,17 +209,25 @@ Measured 2026-12-16 with a mock origin and CLI 2.1.347 in `--permission-mode aut
 `flagged`, `unavailable` and `{"type":"unsupported"}` all did not. The beta header and
 the `safeguards` field reach the router on every Auto-mode request.
 
-**When to turn it on (2026-12-21).** A person who keeps
-`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` or `DISABLE_TELEMETRY` set for privacy has feature-flag
-fetching off, and from CLI v2.1.282 such a session asks the server for the review by default
-(code.claude.com/docs/en/permission-modes, "Auto mode", read 2026-12-21). A routed provider
-cannot answer, so every action that needs a check asks. The switch is the way to keep those
-variables on: a live router with the variable set logged `SAFEGUARDS` reviews on Auto-mode
-turns. The alternative is to unset them and point `autoModeClassifier` at a trusted model. The
-cost of the switch is that the recent conversation goes to the review model the classifier rows
-name; a review that cannot finish still asks. The same page says that from 2027-02-16 a
-session without server-side review shows a prompt or a denial for actions Auto mode would
-check. The dashboard states this under the classifier rows (`classifier.safeguardsWhen`).
+**When to turn it on (2026-12-21, reworded 2026-12-22).** Two separate reasons, not one.
+(1) The person has `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` or `DISABLE_TELEMETRY` set, so
+feature-flag fetching is off; from CLI v2.1.282 such a session asks the server for the review by default
+(code.claude.com/docs/en/permission-modes, "Auto mode", read 2026-12-21). A routed provider cannot
+answer, so every action that needs a check asks. A live router with the variable set logged
+`SAFEGUARDS` reviews on Auto-mode turns. (2) From 2027-02-16 the same page says a session without
+server-side review shows a prompt or a denial for actions Auto mode would check, which is every
+session on a routed model, whatever is set. With neither, the switch can stay off and the CLI's own
+fallback classifier requests (routed by `autoModeClassifier`) do the checking; that was measured by
+the maintainer on CLI 2.1.353 (#210), not re-measured here after the variable was unset on 2026-12-22.
+The alternative to the switch is to unset the variables and point `autoModeClassifier` at a trusted
+model. The cost of the switch is that the recent conversation goes to the review model the classifier
+rows name; a review that cannot finish still asks. The dashboard states this under the classifier
+rows (`classifier.safeguardsWhen`, with the cost as its headline in `classifier.safeguardsWhenTitle`).
+The note is written for a person who does not know the mechanism (2026-12-22): when to turn it on (by the
+symptom, frequent confirmations), when to leave it off, the cost, how to check, one per line. It also says
+the two model rows are separate: they route the CLI's own classifier requests with the switch off too, for
+official-model sessions as well (measured 2026-12-22: a `claude-sonnet-5-6` session's `claude-sonnet-5`
+classifier requests went to the DeepSeek target chosen there).
 
 `autoModeSafeguards: true` (Clients page, under "Auto mode classifier"; off by default)
 makes the router answer the review itself for a turn a non-Anthropic provider produced
