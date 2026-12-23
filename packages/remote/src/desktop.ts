@@ -43,7 +43,7 @@ const NAMED_YOUNG_MS = 60_000;
 const NAMED_RESCAN_MS = 2_000;
 type RecordValue = Record<string, unknown>;
 type Summarize = (tool: string, input: RecordValue, cwd: string) => string;
-interface Source { file: string; size: number; mtime: number; unfinished: boolean; summary: SessionSummary }
+interface Source { file: string; size: number; mtime: number; unfinished: boolean; summary: SessionSummary; /** when the prompt that names `summary.permissionMode` was written */ modeAt?: number }
 /** Where a snapshot import stopped in its transcript, and the conversion state needed to go on from there. */
 interface ImportCursor {
   offset: number;
@@ -510,8 +510,8 @@ function lineFingerprint(r: RecordValue): number {
  */
 class LineCopies {
   private versions = new Map<string, Set<number>>();
-  copy(line: string): boolean {
-    const r = record(line);
+  copy(line: string): boolean { return this.copyOf(record(line)); }
+  copyOf(r: RecordValue | null): boolean {
     const src = str(r?.uuid);
     if (!r || src === "") return false;
     const hash = lineFingerprint(r);
@@ -1582,6 +1582,30 @@ export class DesktopSessions {
     try { return fs.fstatSync(fd).size; } finally { fs.closeSync(fd); }
   }
 
+  /** The main conversation in the tail window, as it was first written. A Remote Control reconnect appends a block of it
+   * once more under its old uuids and times (LineCopies), and what that says must not pass for the newest words. A line is
+   * such a copy when the window holds its first writing, or when it is older than the window: that stands above it. Only a
+   * prompt can be both older and new, typed long before its turn came; then nothing old follows it. */
+  private *recentLines(fd: number): Generator<RecordValue> {
+    const copies = new LineCopies();
+    const time = (r: RecordValue): number => typeof r.timestamp === "string" ? Date.parse(r.timestamp) : NaN;
+    const lines = windowLines(fd, fs.fstatSync(fd).size, true).map(record).filter(r => r !== null && r.isSidechain !== true && r.isMeta !== true) as RecordValue[];
+    const from = lines.map(time).find(Number.isFinite) ?? -Infinity;
+    let typed: RecordValue | null = null;
+    for (const r of lines) {
+      const at = time(r);
+      const copy = copies.copyOf(r);
+      const old = copy || at < from;
+      if (typed && (old || Number.isFinite(at))) {
+        if (!old) yield typed;
+        typed = null;
+      }
+      if (!old) yield r;
+      else if (!copy && humanPrompt(r)) typed = r;
+    }
+    if (typed) yield typed;
+  }
+
   /** Whether the transcript's newest turn ended ok, from the tail window; null when nothing in it
    * says. A Mac session the host is not tailing offers no other word on how its turn ended, so this
    * is what turns an alert's "finished" into "failed"; anything unreadable stays null and the caller
@@ -1596,9 +1620,7 @@ export class DesktopSessions {
     try {
       let outcome: boolean | null = null;
       let apiError = false;
-      for (const line of windowLines(fd, fs.fstatSync(fd).size, true)) {
-        const r = record(line);
-        if (!r || r.isSidechain === true || r.isMeta === true) continue;
+      for (const r of this.recentLines(fd)) {
         if (r.type === "result") { outcome = r.subtype === "success" && r.is_error !== true; apiError = false; }
         else if (r.type === "system" && r.subtype === "turn_duration") { outcome = true; apiError = false; }
         else if (r.type === "assistant") apiError = r.isApiErrorMessage === true;
@@ -1618,9 +1640,7 @@ export class DesktopSessions {
     try { fd = this.open(source.file); } catch (error) { if (missing(error)) return null; throw error; }
     try {
       let found: TurnWrapUp | null = null;
-      for (const line of windowLines(fd, fs.fstatSync(fd).size, true)) {
-        const r = record(line);
-        if (!r || r.isSidechain === true || r.isMeta === true) continue;
+      for (const r of this.recentLines(fd)) {
         if (humanPrompt(r)) { found = null; continue; }
         const content = object(r.message)?.content;
         const blocks = Array.isArray(content) ? content : [];
@@ -1638,31 +1658,40 @@ export class DesktopSessions {
 
   /** Private notification context from a bounded, read-only tail; never imports a session log. */
   pushContext(id: string): { text: string; error: string } {
+    const { text, error } = this.lastWords(id);
+    return { text, error };
+  }
+
+  /** The newest turn's last words and error, from the same window. `at`: when those words were written, by their line's own time. */
+  lastWords(id: string): { text: string; error: string; at?: number } {
     const source = this.sources.get(id);
     if (!source) return { text: "", error: "" };
     const fd = this.open(source.file);
     try {
-      let answer = "", error = "";
-      for (const line of windowLines(fd, fs.fstatSync(fd).size, true)) {
-        const r = record(line);
-        if (!r || r.isSidechain === true || r.isMeta === true) continue;
-        if (prompt(r)) { answer = ""; error = ""; }
+      let answer = "", error = "", at = NaN;
+      for (const r of this.recentLines(fd)) {
+        if (prompt(r)) error = "";
+        // A worker's report starts a turn too, but the person has not moved past the words before it.
+        if (humanPrompt(r)) { answer = ""; at = NaN; }
         if (r.type === "assistant") {
           const content = object(r.message)?.content;
           const value = Array.isArray(content) ? content.flatMap(b => {
             const block = object(b);
             return block?.type === "text" ? [str(block.text)] : [];
           }).join("\n") : "";
-          if (value.trim()) answer = value;
+          if (value.trim()) { answer = value; at = typeof r.timestamp === "string" ? Date.parse(r.timestamp) : NaN; }
         }
         if (r.type === "result" && (r.subtype !== "success" || r.is_error === true)) error = str(r.result) || str(r.subtype);
       }
-      return { text: answer, error };
+      return { text: answer, error, ...(Number.isFinite(at) ? { at } : {}) };
     } finally { fs.closeSync(fd); }
   }
 
   /** The mode the Claude app last ran this session in, from the transcript's newest user prompt. */
   permissionMode(id: string): PermissionMode | undefined { return this.sources.get(id)?.summary.permissionMode; }
+
+  /** When that prompt was written (its line's own timestamp); undefined for a line that carries none. */
+  permissionModeAt(id: string): number | undefined { return this.sources.get(id)?.modeAt; }
 
   /** The transcript's current title (a Mac rename lands as a custom-title line), without liveness checks. Read-only. */
   metadataOf(id: string): Pick<SessionSummary, "title" | "model"> | null {
@@ -2030,7 +2059,7 @@ export class DesktopSessions {
     try { fd = this.open(file); } catch (error) { if (missing(error)) return null; throw error; }
     try {
       let cwd = "", model = "", ownTitle = "", firstPrompt = "";
-      let mode: PermissionMode | null = null;
+      let mode: PermissionMode | null = null, modeAt: number | undefined;
       let createdAt = stat.birthtimeMs;
       const tail = windowLines(fd, stat.size, true);
       for (const line of [...windowLines(fd, stat.size, false), ...tail]) {
@@ -2040,16 +2069,22 @@ export class DesktopSessions {
         if (!firstPrompt) firstPrompt = title(prompt(r));
         // Only a person's prompt carries the top-level mode; later user lines without one (tool
         // results) keep the last seen mode, so the newest prompt's mode wins.
-        if (r.type === "user") { const named = permissionMode(r.permissionMode); if (named) mode = named; }
         if (r.type === "custom-title" && typeof r.customTitle === "string") ownTitle = title(r.customTitle);
         if (r.type === "summary" && typeof r.summary === "string" && !ownTitle) ownTitle = title(r.summary);
         const m = object(r.message);
         if (r.type === "assistant" && typeof m?.model === "string") model = m.model;
         const at = typeof r.timestamp === "string" ? Date.parse(r.timestamp) : NaN;
+        // By its own time, not its place: a reconnect appends older prompts again. An undated one never replaces a dated one.
+        const named = r.type === "user" ? permissionMode(r.permissionMode) : null;
+        if (named && (Number.isFinite(at) ? modeAt === undefined || at >= modeAt : modeAt === undefined)) { mode = named; modeAt = Number.isFinite(at) ? at : undefined; }
         if (Number.isFinite(at)) createdAt = Math.min(createdAt, at);
       }
       if (!cwd) return null;
-      return { file, size: stat.size, mtime: stat.mtimeMs, unfinished: unfinishedTurn(tail), summary: { id, title: ownTitle || firstPrompt || id, cwd, model, ...(mode ? { permissionMode: mode } : {}), effort: null, state: "stopped", pending: 0, createdAt, updatedAt: stat.mtimeMs, lastSeq: 0, epoch: "", origin: "desktop", readOnly: false } };
+      // A transcript that only grew: the prompt that named the known mode may have slid out of both windows.
+      const known = this.sources.get(id);
+      if (known?.file === file && stat.size >= known.size && known.summary.permissionMode &&
+          (!mode || known.modeAt !== undefined && !(modeAt !== undefined && modeAt >= known.modeAt))) { mode = known.summary.permissionMode; modeAt = known.modeAt; }
+      return { file, size: stat.size, mtime: stat.mtimeMs, ...(modeAt !== undefined ? { modeAt } : {}), unfinished: unfinishedTurn(tail), summary: { id, title: ownTitle || firstPrompt || id, cwd, model, ...(mode ? { permissionMode: mode } : {}), effort: null, state: "stopped", pending: 0, createdAt, updatedAt: stat.mtimeMs, lastSeq: 0, epoch: "", origin: "desktop", readOnly: false } };
     } finally { fs.closeSync(fd); }
   }
 
