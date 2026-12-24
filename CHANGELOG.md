@@ -73,6 +73,33 @@
   was switched to in Claude Code. A declared id is now taken whole, and an effort after it
   (`…@1m@high`) is still split off. Ids nothing declares, and plain `model@effort`, read as before.
 
+## 0.12.92 — 2026-12-23
+
+### Fixed
+
+- **A file Google refuses no longer kills an Antigravity conversation.** After agy opened a
+  password-protected PDF, every later message failed with a 502, even after a rewind. The
+  conversation now goes on from just before the file was opened, keeping what agy knew, and agy is
+  told not to open it again. When that point is not known, it goes on in a new agy session with the
+  conversation replayed. The error says what probably went wrong.
+- **An effort asked for in chat, such as "추론 엑하", lasts that turn only.** The session's Claude also
+  set the app's effort for the whole session, which turned Auto off. A level stays only when you ask
+  for it to stay ("앞으로", "고정", "from now on"). It also works for one turn while Auto is off.
+- **The limits row keeps its window names (weekly, 5 hours) while the band has room for them.**
+
+## 0.12.91 — 2026-12-23
+
+### Fixed
+
+- **Automatic effort works on Opus 5.6 and Sonnet 5.6.** The mod showed "Paused" on both, because its
+  list of models that keep the prompt cache across an effort change stopped at 5.5. Both were measured
+  to keep it. A later 5.x release of these families no longer pauses Auto.
+- **A last line with just the level, such as "추론 최대", sets the effort for that message** even when
+  the judge model does not answer.
+- **Opus 5.6 and Sonnet 5.6 have a cost.** They were missing from the price table and from the model
+  lists shown when Anthropic's own list cannot be read.
+- **The phone shows a time under a minute as "now" in English.**
+
 ## 0.12.90 — 2026-12-23
 
 The computer's side of Ripple Remote 1.0.24, coming to the App Store and Google Play, whose first
