@@ -572,8 +572,11 @@ export type Config = {
    * "Optional Auto mode classifier target"). `provider`/`model`/`effort` take every classifier
    * request; `stage1` takes the first stage's yes/no instead. Either may be left out, and `stage1`
    * may be "native": a request neither claims goes through ordinary routing, as without the setting.
+   * The top level or `stage1` may be "follow" instead (or `follow: true` beside the rest's target):
+   * the classifier goes wherever the conversation's own model went, through that session's latest
+   * model turn (ARCHITECTURE §2, "Follow the conversation's model").
    */
-  autoModeClassifier?: Partial<ClassifierTarget> & { stage1?: ClassifierTarget | "native" };
+  autoModeClassifier?: Partial<ClassifierTarget> & { follow?: boolean; stage1?: ClassifierTarget | "native" | "follow" };
   /**
    * Opt-in: answer Claude Code's server-side Auto mode review (`safeguards` on the request) for a
    * routed model, with the router's own two-stage review through the targets above (ARCHITECTURE §2,
@@ -951,16 +954,19 @@ export function validate(c: Config): string[] {
         if (typeof target.model !== "string" || !target.model.trim()) errors.push(`${label}: missing model`);
         if (target.effort !== undefined && typeof target.effort !== "string") errors.push(`${label}: effort must be a string`);
       };
+      if (settings.follow !== undefined && settings.follow !== true && settings.follow !== false) errors.push("autoModeClassifier.follow must be true or false");
+      const follow = settings.follow === true;
       const routesRest = settings.provider !== undefined || settings.model !== undefined || settings.effort !== undefined;
+      if (routesRest && follow) errors.push("autoModeClassifier: follow cannot be combined with a target");
       if (routesRest) checkTarget(settings, "autoModeClassifier");
       const stage1 = settings.stage1;
-      const routesStage1 = stage1 !== undefined && stage1 !== "native";
-      if (routesStage1) {
-        if (!stage1 || typeof stage1 !== "object") errors.push(`autoModeClassifier.stage1 must be an object or "native"`);
+      if (stage1 !== undefined && stage1 !== "native" && stage1 !== "follow") {
+        if (!stage1 || typeof stage1 !== "object") errors.push(`autoModeClassifier.stage1 must be an object, "native" or "follow"`);
         else checkTarget(stage1, "autoModeClassifier.stage1");
       }
       // Both sides on ordinary routing is the same as no setting; saying so beats a silent no-op.
-      if (!routesRest && !routesStage1) errors.push("autoModeClassifier names no target");
+      const routesStage1 = stage1 !== undefined && stage1 !== "native";
+      if (!routesRest && !routesStage1 && !follow) errors.push("autoModeClassifier names no target");
     }
   }
   if (c.webSearch !== undefined && c.webSearch !== "native") {

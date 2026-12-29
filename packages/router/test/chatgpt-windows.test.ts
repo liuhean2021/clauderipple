@@ -89,7 +89,7 @@ test("a window the operator saved on the picker entry wins over the catalogue, a
 
   const cleared: Config = { ...cfg, cli: { ...cfg.cli, extraModels: [{ model: "gpt-6.1-sol", name: "GPT-6.1 Sol" }] } };
   assert.equal(boot(cleared).auto_compact_windows["gpt-6.1-sol"], 475000, "no saved window follows the catalogue");
-  assert.deepEqual(chatPickerModels(cleared).find((e) => e.model === "gpt-6.1-sol"), { model: "gpt-6.1-sol", name: "GPT-6.1 Sol", contextWindow: 475000 }, "and the picker state follows it too");
+  assert.deepEqual(chatPickerModels(cleared).find((e) => e.model === "gpt-6.1-sol"), { model: "gpt-6.1-sol", name: "gpt-6.1-sol · chatgpt", contextWindow: 475000 }, "and the picker state follows it too");
 
   // The entry may carry the figure it was ticked with; that copy is not a choice.
   const copied: Config = { ...cfg, cli: { ...cfg.cli, extraModels: [{ model: "gpt-6.1-sol", name: "GPT-6.1 Sol", contextWindow: 272000 }] } };

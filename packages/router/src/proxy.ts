@@ -32,7 +32,7 @@ import { readWorkerLadder, type WorkerLadderRoute } from "../../mod/hooks/ladder
 import { routingSettings } from "../../mod/hooks/modes.ts";
 import { candidateKey, isAllowed } from "../../mod/hooks/settings.ts";
 import { readCompactModel, readModRoutingSettings } from "./mod-settings.ts";
-import { CompactPicks, THREAD_UNSUPPORTED, continuesTranslatedTurn, decide, effortOf, isSmallFastSideRequest, requestKind, resolve, rewriteBody, stripThreadFields, threadDecision, type RequestKind, type Resolved } from "./routing.ts";
+import { CompactPicks, THREAD_UNSUPPORTED, continuesTranslatedTurn, decide, effortOf, isSmallFastSideRequest, refusesSecondCheck, requestKind, resolve, rewriteBody, stripThreadFields, threadDecision, type FollowTarget, type RequestKind, type Resolved } from "./routing.ts";
 import { defaultAgentDir, imageLine, withAgentAliases } from "./agents.ts";
 import { DRAIN_FLUSH_MS, flushWithin } from "./append-writer.ts";
 import { fingerprint } from "./fingerprint.ts";
@@ -423,6 +423,12 @@ export class Proxy {
   private agyBindings: BindingStore | undefined;
   /** Claude Code session id → the working directory its main-session requests name (for its subagents' agy turns). */
   private readonly sessionDirs = new Map<string, string>();
+  /**
+   * Claude Code session id → where that session's latest model turn went (its main turn or one of its
+   * subagents), for a classifier row set to "follow". Store-and-forward only, never persisted: after a
+   * restart an unknown session's classifier goes wherever the CLI's own request would.
+   */
+  private readonly followTargets = new Map<string, FollowTarget>();
   /**
    * Claude Code session id → the person's permission mode as the ClaudeRipple mod last reported it,
    * just before each Antigravity agent request (§4d-iii "Permission prompts"); memory only.
@@ -1434,6 +1440,13 @@ export class Proxy {
     const hasPhotoLines = !!json && body.includes(modPhotosFolder(photosRoot));
     if (json && hasPhotoLines && hintModPhotos(json, photosRoot)) body = Buffer.from(JSON.stringify(json));
     const kind: RequestKind = json && isApiHost && path.startsWith("/v1/messages") ? requestKind(json, pathname, method, requestClass) : "turn";
+    // A classifier row set to "follow": hand `decide` where this session's own model went. Added only
+    // to the router's copy of the classifier request; it is not forwarded (the classifier route
+    // rewrites the body's model and nothing else of its own, so the field is stripped before it leaves).
+    if (json && kind === "auto-mode-classifier") {
+      const seen = record.session ? this.followTargets.get(record.session) : undefined;
+      if (seen) json.clauderipple_follow = { provider: seen.provider, model: seen.model, ...(seen.effort ? { effort: seen.effort } : {}) };
+    }
     // A WebSearch arrives as its own request aimed at ANTHROPIC_SMALL_FAST_MODEL, recognised by the
     // forced `web_search` server tool rather than by its model id. Recognise it whether or not a
     // backend is configured: `cfg.webSearch` decides who answers it, but knowing that this is a
@@ -1598,6 +1611,8 @@ export class Proxy {
       : fetchRoute ? { route: fetchRoute, model: fetchRoute.model, label: `web fetch via ${fetchRoute.provider}`, purpose: "web-fetch" } : null;
     const safeguardAsk = cfg.autoModeSafeguards === true ? requestedSafeguards(json) : null;
     const safeguardMessages = safeguardAsk ? json?.messages : undefined;
+    /** Where this turn went, for a review row set to "follow": the reviewed turn's own model. */
+    let reviewed: FollowTarget | undefined;
     const originalBody = body;
     const originalJson = override ? structuredClone(json) : null;
     const originalRecord = { ...record };
@@ -1633,7 +1648,7 @@ export class Proxy {
             const started = Date.now();
             const verdicts = await reviewToolUses(uses, { context: safeguardAsk.context, messages: safeguardMessages, signal: clientGone.signal, warn: (message) => log.warn(message), call: async (stage, system, user, signal) => {
               try {
-                return await this.safeguardCall(stage, system, user, signal);
+                return await this.safeguardCall(stage, system, user, signal, reviewed);
               } catch (error) {
                 // The verdict only carries a reason; the cause is here, for "why am I still asked".
                 log.warn(`SAFEGUARDS stage ${stage} ${error instanceof SafeguardError ? error.reason : "error"}: ${(error as Error).message}`);
@@ -1705,6 +1720,8 @@ export class Proxy {
       const decision = override
         ? { route: fetchTarget, refusal: override.refusal ?? null }
         : json ? decide(model, json, cfg, kind, poolUnlisted) : { route: null, refusal: null };
+      // The hint has been read; a later re-serialised body, passed through or routed, must not carry it.
+      if (json) delete json.clauderipple_follow;
       let resolved = decision.route;
       const ladderKey = subagent && record.session ? `${record.session}:${agentId}` : undefined;
       if (!fetchTarget && subagent && resolved && json) {
@@ -1787,6 +1804,13 @@ export class Proxy {
       // Claude Code's compaction (it may compact with the card open, the result in its transcript) and
       // its side requests go to their own slots without any model switch.
       const realTurn = kind === "turn" && requestClass !== "auxiliary" && requestClass !== "side_reply";
+      // The conversation's own turn, which a "follow" classifier row goes with: not a subagent's, and
+      // not a side request (the CLI names its class, or it offers no tools over a single message).
+      const mainTurn = realTurn && !subagent && pathname === "/v1/messages" && !!record.session && !!json &&
+        (requestClass === "main" || (requestClass === undefined &&
+          !((!Array.isArray(json.tools) || json.tools.length === 0) && Array.isArray(json.messages) && json.messages.length <= 1)));
+      // Back on a model nothing routes: the classifier no longer follows the earlier provider.
+      if (mainTurn && !route) this.followTargets.delete(record.session!);
       if (pathname === "/v1/messages" && json && realTurn && !(route && cfg.providers[route.provider] && providerFor(cfg.providers[route.provider]!, route.model).type === "antigravity-cli")) {
         this.withdrawAgyCards(json);
       }
@@ -1935,6 +1959,18 @@ export class Proxy {
           const threaded = provider.type === "anthropic" && !override;
           const clientEffort = threaded ? effortOf(json) : undefined;
           rewriteBody(json, route, cfg.effortClamp);
+          if (kind === "turn" && route.provider && pathname !== "/v1/messages/count_tokens") {
+            reviewed = {
+              provider: cfg.providers[route.provider]?.type === "anthropic" ? null : route.provider,
+              model: route.model,
+              ...(route.effort ? { effort: route.effort } : {}),
+            };
+            if (mainTurn) {
+              this.followTargets.delete(record.session!);
+              this.followTargets.set(record.session!, reviewed);
+              if (this.followTargets.size > 2_000) this.followTargets.delete(this.followTargets.keys().next().value!);
+            }
+          }
           if (threaded) {
             const kept = this.continuedEffort(json, route, clientEffort, log);
             threadRoute = {
@@ -3214,31 +3250,51 @@ export class Proxy {
   }
 
   /**
-   * Where one stage of the Auto mode review goes. A side the settings name goes there. A side left on
-   * "Claude Code default" goes where the CLI's own classifier request would: Sonnet 5 through ordinary
-   * routing, or the Claude account pool when nothing routes it elsewhere. The first stage follows the
-   * second's target when only that one is set, as the classifier requests themselves do.
+   * Where one stage of the Auto mode review goes. A side the settings name goes there. A side set to
+   * "follow" goes where `follow` names (the session's latest model turn, passed by the proxy wrapper);
+   * a followed Claude conversation means the native pool. A side left on "Claude Code default" goes
+   * where the CLI's own classifier request would: Sonnet 5 through ordinary routing, or the Claude
+   * account pool when nothing routes it elsewhere. The first stage follows the second's target when
+   * only that one is set, as the classifier requests themselves do.
    */
-  private safeguardTarget(cfg: Config, stage: 1 | 2): { provider: string; model: string; effort?: string } | null {
+  private safeguardTarget(cfg: Config, stage: 1 | 2, follow?: { provider: string | null; model: string; effort?: string }): { provider: string; model: string; effort?: string } | null {
     const settings = cfg.autoModeClassifier;
+    const fallback = (): { provider: string; model: string; effort?: string } | null => {
+      const model = "claude-sonnet-5";
+      const decision = decide(model, {}, cfg, "turn", true);
+      if (decision.route) return { provider: decision.route.provider, model: decision.route.model, ...(decision.route.effort ? { effort: decision.route.effort } : {}) };
+      const pool = Object.entries(cfg.providers).find(([, provider]) => provider.type === "anthropic" && provider.accountPool === true);
+      return pool ? { provider: pool[0], model } : null;
+    };
+    const followed = (): { provider: string; model: string; effort?: string } | null => {
+      if (!follow || (stage === 2 && refusesSecondCheck(follow.model))) return fallback();
+      if (follow.provider !== null) return { provider: follow.provider, model: follow.model, ...(follow.effort ? { effort: follow.effort } : {}) };
+      // A Claude conversation: the account pool when one is on, else nothing to name (the CLI's own
+      // official routing answers it).
+      const pool = Object.entries(cfg.providers).find(([, provider]) => provider.type === "anthropic" && provider.accountPool === true);
+      if (pool) return { provider: pool[0], model: follow.model, ...(follow.effort ? { effort: follow.effort } : {}) };
+      const decision = decide(follow.model, {}, cfg, "turn", true);
+      return decision.route ? { provider: decision.route.provider, model: decision.route.model, ...(decision.route.effort ? { effort: decision.route.effort } : {}) } : null;
+    };
     const rest = settings && settings.provider !== undefined && settings.model !== undefined
       ? { provider: settings.provider, model: settings.model, ...(settings.effort !== undefined ? { effort: settings.effort } : {}) } : undefined;
     const first = settings?.stage1;
+    const restUsesFollow = settings?.follow === true;
     const own = stage === 1
-      ? (first === undefined ? rest : first === "native" ? undefined : first)
-      : rest;
+      ? (first === undefined ? (restUsesFollow ? "follow" : rest) : first)
+      : restUsesFollow ? "follow" : rest;
+    // A conversation whose model is unknown (another session, or nothing since a restart) follows
+    // nothing: its check goes where the CLI's own default would, as a "Claude Code default" row.
+    if (own === "follow") return followed();
+    if (own === "native") return fallback();
     if (own) return { provider: own.provider, model: own.model, ...(own.effort !== undefined ? { effort: own.effort } : {}) };
-    const model = "claude-sonnet-5";
-    const decision = decide(model, {}, cfg, "turn", true);
-    if (decision.route) return { provider: decision.route.provider, model: decision.route.model, ...(decision.route.effort ? { effort: decision.route.effort } : {}) };
-    const pool = Object.entries(cfg.providers).find(([, provider]) => provider.type === "anthropic" && provider.accountPool === true);
-    return pool ? { provider: pool[0], model } : null;
+    return fallback();
   }
 
   /** One non-streaming Messages call for the Auto mode review. Resolves to the reply text. */
-  private async safeguardCall(stage: 1 | 2, system: string, user: string, signal?: AbortSignal): Promise<string> {
+  private async safeguardCall(stage: 1 | 2, system: string, user: string, signal?: AbortSignal, follow?: { provider: string | null; model: string; effort?: string }): Promise<string> {
     const cfg = this.deps.config();
-    const target = this.safeguardTarget(cfg, stage);
+    const target = this.safeguardTarget(cfg, stage, follow);
     const configured = target ? cfg.providers[target.provider] : undefined;
     if (!target || !configured) throw new SafeguardError("error", "no review target: add a Claude account-pool provider or name a classifier");
     const provider = providerFor(configured, target.model);

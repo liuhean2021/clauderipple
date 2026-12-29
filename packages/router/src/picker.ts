@@ -12,10 +12,11 @@
 
 import type { CliModel, Config } from "./config.ts";
 import { resolve } from "./routing.ts";
-import { modelBase } from "./targets.ts";
+import { modelBase, splitModelEffort } from "./targets.ts";
 import { clampEffort } from "./compat.ts";
 import { isJudgeOnlyModel, isOrchestratorModel } from "./model-policy.ts";
 import { chatgptModelWindow } from "./providers/chatgpt/windows.ts";
+import { PRESETS } from "./presets.ts";
 
 export const BOOTSTRAP_PATHS = ["/edge-api/bootstrap", "/api/bootstrap"];
 
@@ -63,8 +64,59 @@ function narrowThinking(entry: ModelEntry, levels: string[]): void {
   entry.thinking = { ...thinking, effort_options: kept.map(({ recommended: _recommended, ...option }) => (option.id === preferred ? { ...option, recommended: true } : option)) };
 }
 
+/**
+ * The label Claude Code shows for a routed model: its full id and the supplier that carries it, so
+ * the same model on two providers no longer read alike. A first-party Claude model (or one with no
+ * provider behind it) reads as the bare id. The supplier is the provider whose key prefixes the id
+ * (`magpie` for `cursor/auto-smart`), else the model's declared owner, else the route that answers it.
+ */
+export function modelDisplayName(cfg: Config, id: string): string {
+  const base = modelBase(id, cfg);
+  const provider = providerForDisplay(cfg, id);
+  if (!provider) return base;
+  return `${base} · ${providerTitle(provider, cfg.providers[provider])}`;
+}
+
+/** The configured provider a model id belongs to: its declared owner, a provider of the same name, or the target of its route. */
+export function providerForDisplay(cfg: Config, id: string): string | undefined {
+  const base = modelBase(id, cfg);
+  // A qualified id (`provider/model`) names its provider directly: magpie serves its whole
+  // catalogue under one key, so `deepseek/deepseek-flash` is magpie's model, not a second provider.
+  const cut = base.indexOf("/");
+  if (cut > 0 && cfg.providers[base.slice(0, cut)] !== undefined) return base.slice(0, cut);
+  const owners = Object.keys(cfg.providers).filter((name) => (cfg.providers[name]!.models ?? []).some((m) => m.id === base || m.id === id));
+  if (owners.length === 1) return owners[0];
+  if (cfg.providers[base] !== undefined) return base;
+  // A direct rule, a route or a provider's own list names the provider even when that provider is
+  // not in the config (tests, or a preset whose provider is not saved yet): the title then is the key.
+  const target = resolve(id, {}, cfg) ?? resolve(base, {}, cfg);
+  if (target) return target.provider;
+  // A model with no provider behind it is Claude Code's own: no supplier is named for it.
+  return undefined;
+}
+
+/** A provider's display title, as the dashboard shows it: its label, its preset's name, or the key. */
+export function providerTitle(name: string, provider: { label?: string; preset?: string } | undefined): string {
+  const label = provider && typeof provider.label === "string" && provider.label.trim();
+  if (label) return label;
+  if (provider?.preset) {
+    const preset = PRESETS.find((entry) => entry.id === provider.preset);
+    if (preset?.name) return preset.name.replace(/\s*\([^)]*\)\s*$/, "");
+  }
+  return name;
+}
+
 /** Resolve aliases/routes before advertising an entry; a chat-looking alias can target a judge. */
 export function chatPickerModels(cfg: Config, keepModels: ReadonlySet<string> = new Set()): CliModel[] {
+  // Every routed model is shown in Claude Code by its full id and supplier; the friendly name the
+  // dashboard keeps in `cli.extraModels[].name` is what the provider gave it, not what is listed.
+  // Shown as the id Claude Code should send back: the full id with its supplier and, when the
+  // entry names an effort (an agent file's model), that effort after them.
+  const named = (entry: CliModel): CliModel => {
+    const shown = modelDisplayName(cfg, entry.model);
+    const { effort } = splitModelEffort(entry.model, cfg);
+    return { ...entry, name: effort && !shown.endsWith(` · ${effort}`) ? `${shown} · ${effort}` : shown };
+  };
   return cfg.cli.extraModels
     .filter(entry => !isJudgeOnlyModel(entry.model) && !isJudgeOnlyModel(resolve(entry.model, {}, cfg)?.model ?? cfg.aliases[modelBase(entry.model, cfg)] ?? ""))
     // The Antigravity agent's Orchestrator models are not offered, saved or not (model-policy.ts); only
@@ -74,14 +126,14 @@ export function chatPickerModels(cfg: Config, keepModels: ReadonlySet<string> = 
     .map(entry => {
       // A window the operator set on this entry is the one the router advertises, catalogue or not
       // (`pickerWindowOverride`, §4 2026-10-30).
-      if (pickerWindowOverride(cfg, entry.model) !== undefined) return entry;
+      if (pickerWindowOverride(cfg, entry.model) !== undefined) return named(entry);
       // Otherwise a ChatGPT-subscription model follows the live catalogue: config carried 272000
       // for 6.1 Sol while Codex runs 475000 (§4, 2026-10-23).
       const live = chatgptModelWindow(cfg, entry.model);
-      if (live) return { ...entry, contextWindow: live };
-      if (entry.contextWindow) return entry;
+      if (live) return named({ ...entry, contextWindow: live });
+      if (entry.contextWindow) return named(entry);
       const window = providerModelWindow(cfg, entry.model);
-      return window ? { ...entry, contextWindow: window } : entry;
+      return named(window ? { ...entry, contextWindow: window } : entry);
     });
 }
 

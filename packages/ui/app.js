@@ -134,7 +134,9 @@ function modelsOf(provider) {
   const value = (provider && provider.models) || [];
   return value.map((model) => typeof model === "string" ? { id: model, name: model } : model).filter((model) => model && model.id);
 }
-function labelOf(model) { return model.name || model.id; }
+// A person picks a model by the id its provider gives it: two providers' friendly names can read
+// alike. A config entry still records `model.name || model.id` as the model's name.
+function labelOf(model) { return model.id; }
 function clone(value) { return JSON.parse(JSON.stringify(value)); }
 function safeName(value) { return value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, ""); }
 // A name with no Latin letters ("하이브") slugs to nothing: fall back to the URL's domain ("thehive").
@@ -208,6 +210,7 @@ function knownProviderNames() {
  * same ("ChatGPT (work)" beside "ChatGPT (personal)"), so two of a kind stay apart in a list or a menu.
  */
 function providerDisplayName(name, provider = providerEntry(name)) {
+  if (name === undefined || name === null || name === "") return "";
   const title = providerTitle(name, provider);
   const clash = knownProviderNames().some((key) => key !== name && providerTitle(key, providerEntry(key)) === title);
   return title !== name && clash ? `${title} (${name})` : title;
@@ -1647,7 +1650,7 @@ function renderClientPickerModels(enabled) {
     const input = el("input", { type: "checkbox", checked: checked.has(model.id) });
     input.dataset.model = model.id;
     input.dataset.provider = group.name;
-    input.dataset.name = labelOf(model);
+    input.dataset.name = model.name || model.id;
     const discovered = discoveredContextWindow(group.name, model.id);
     const saved = savedContextWindow(model.id);
     const catalogWindow = pickerContextWindows.catalogWindows[model.id];
@@ -1716,11 +1719,9 @@ function renderClientPickerOrder(enabled) {
   card.hidden = ids.length < 2;
   if (card.hidden) { pickerOrderDrawnFor = { key: null }; return; }
   const box = $("#client-picker-order");
-  const entries = (currentConfig.cli && currentConfig.cli.extraModels) || [];
   const rows = ids.map((id) => {
-    const entry = entries.find((item) => item.model === id);
     const owner = pickerOwner(currentConfig, id);
-    return { id, name: (entry && entry.name) || id, provider: owner ? providerDisplayName(owner, currentConfig.providers[owner] || {}) : "" };
+    return { id, name: id, provider: owner ? providerDisplayName(owner, currentConfig.providers[owner] || {}) : "" };
   });
   const key = JSON.stringify(rows);
   if (key === pickerOrderDrawnFor.key && box.childElementCount) return;
@@ -1946,34 +1947,46 @@ async function saveModelSlots() {
 // Code's own choice. The config can spell the same two rows several ways, so the two functions
 // below are the only translation between them.
 
-/** The two rows a setting shows, `{ first, rest }`: each a target, or null for Claude Code's own. */
+// A row is a target ({ provider, model, effort? }) that names a model, "follow" (the conversation's
+// own model), or null for Claude Code's own. Choosing "follow" saves { follow: true } (both rows) or
+// stage1: "follow", written by the same two functions. The helpers live inside each function because
+// tests evaluate them on their own (ui-auto-classifier.test.ts).
+/** The two rows a setting shows, `{ first, rest }`: each a target, "follow" or null for Claude Code's own. */
 function classifierRowsOf(settings) {
+  const FOLLOW = "follow";
+  const isPicked = (row) => !!row && typeof row === "object";
   if (!settings || typeof settings !== "object") return { first: null, rest: null };
   const pick = (target) => ({ provider: target.provider, model: target.model, ...(target.effort ? { effort: target.effort } : {}) });
-  const rest = settings.provider && settings.model ? pick(settings) : null;
+  const restFollow = settings.follow === true;
+  const rest = restFollow ? FOLLOW : settings.provider && settings.model ? pick(settings) : null;
   const stage1 = settings.stage1;
   // Without `stage1` the first stage follows the main target, so both rows show it.
   if (stage1 === undefined) return { first: rest, rest };
-  return { first: stage1 && typeof stage1 === "object" ? pick(stage1) : null, rest };
+  return { first: stage1 === FOLLOW ? FOLLOW : isPicked(stage1) ? pick(stage1) : null, rest };
 }
 /** The setting two rows save, or undefined when both are Claude Code's own and the field goes. */
 function classifierSettingOf(first, rest) {
-  if (!first && !rest) return undefined;
-  if (!rest) return { stage1: first };
-  if (!first) return { ...rest, stage1: "native" };
+  const FOLLOW = "follow";
+  const isFollow = (row) => row === FOLLOW;
+  const isPicked = (row) => !!row && typeof row === "object";
+  if (isFollow(rest)) return isFollow(first) ? { follow: true } : isPicked(first) ? { follow: true, stage1: first } : { follow: true, stage1: "native" };
+  if (isFollow(first)) return isPicked(rest) ? { ...rest, stage1: FOLLOW } : { stage1: FOLLOW };
+  if (!isPicked(first) && !isPicked(rest)) return undefined;
+  if (!isPicked(rest)) return { stage1: first };
+  if (!isPicked(first)) return { ...rest, stage1: "native" };
   const same = first.provider === rest.provider && first.model === rest.model && (first.effort || "") === (rest.effort || "");
   return same ? { ...rest } : { ...rest, stage1: first };
 }
 /** Whether either row of a setting names this provider. */
 function classifierNames(settings, provider) {
   const rows = classifierRowsOf(settings);
-  return [rows.first, rows.rest].some((row) => row && row.provider === provider);
+  return [rows.first, rows.rest].some((row) => !!row && typeof row === "object" && row.provider === provider);
 }
 /** The setting once this provider is gone: a row that named it is Claude Code's own again, and the
  * other row is kept. Undefined when neither row has a target left. */
 function classifierWithout(settings, provider) {
   const rows = classifierRowsOf(settings);
-  const kept = (row) => (row && row.provider === provider ? null : row);
+  const kept = (row) => (!!row && typeof row === "object" && row.provider === provider ? null : row);
   return classifierSettingOf(kept(rows.first), kept(rows.rest));
 }
 
@@ -1997,7 +2010,7 @@ const CLASSIFIER_ASKS = "claude-sonnet-5";
  */
 function classifierFollowsTo(config) {
   const rows = classifierRowsOf(config && config.autoModeClassifier);
-  if (!config || (rows.first && rows.rest)) return null;
+  if (!config || (rows.first && rows.rest && typeof rows.first === "object" && typeof rows.rest === "object")) return null;
   const providers = config.providers || {};
   const undated = (id) => String(id).replace(/-\d{8}$/, "");
   const rule = (config.direct || []).find((entry) => CLASSIFIER_ASKS.startsWith(entry.prefix));
@@ -2037,7 +2050,7 @@ function safeguardsUnsupported(config) {
   const providers = config.providers || {};
   const rows = classifierRowsOf(config.autoModeClassifier);
   const names = [rows.first, rows.rest, classifierFollowsTo(config)]
-    .filter((target) => target && providers[target.provider] && !SAFEGUARD_TARGET_TYPES.has(providers[target.provider].type))
+    .filter((target) => !!target && typeof target === "object" && providers[target.provider] && !SAFEGUARD_TARGET_TYPES.has(providers[target.provider].type))
     .map((target) => target.provider);
   return [...new Set(names)];
 }
@@ -2050,7 +2063,7 @@ function classifierGroups(config) {
   const groups = sideModelGroups(config);
   for (const [name, provider] of Object.entries(config.providers || {})) {
     if (provider.type !== "anthropic" || !isTargetProvider(provider) || modelsOf(provider).length) continue;
-    groups.push({ name, provider, models: claudeModels.map((model) => ({ id: model.id, name: labelOf(model) })) });
+    groups.push({ name, provider, models: claudeModels.map((model) => ({ id: model.id, name: model.name || model.id })) });
   }
   return groups;
 }
@@ -2058,27 +2071,28 @@ function classifierGroups(config) {
 function classifierRow(stage, saved, groups) {
   const target = el("select", {});
   target.appendChild(selectOption("", t("classifier.native")));
+  target.appendChild(selectOption("follow", t("classifier.follow")));
   let found = false;
   for (const group of groups) {
     const optgroup = el("optgroup", { label: providerDisplayName(group.name, group.provider) });
     for (const model of group.models) {
       const option = selectOption(JSON.stringify([group.name, model.id]), labelOf(model));
       if (stage === "rest" && CLASSIFIER_REFUSES_STAGE2.has(model.id)) option.textContent += ` (${t("classifier.refusesStage2")})`;
-      if (saved && saved.provider === group.name && saved.model === model.id) found = true;
+      if (saved && typeof saved === "object" && saved.provider === group.name && saved.model === model.id) found = true;
       optgroup.appendChild(option);
     }
     target.appendChild(optgroup);
   }
   // A target the config names but no provider offers any more must not read as Claude Code's own:
   // saving the row unchanged would then quietly hand the check back.
-  if (saved && !found) target.appendChild(selectOption(JSON.stringify([saved.provider, saved.model]), `${providerDisplayName(saved.provider)} / ${saved.model} (?)`));
-  target.value = saved ? JSON.stringify([saved.provider, saved.model]) : "";
+  if (saved && typeof saved === "object" && !found) target.appendChild(selectOption(JSON.stringify([saved.provider, saved.model]), `${providerDisplayName(saved.provider)} / ${saved.model} (?)`));
+  target.value = saved === "follow" ? "follow" : saved && typeof saved === "object" ? JSON.stringify([saved.provider, saved.model]) : "";
 
   const effort = el("select", { class: "classifier-effort" });
   // "" saves no effort, and the request keeps the effort Claude Code gave it. A saved level the
   // catalogue does not list is kept on first draw, so opening the page never rewrites it.
   const sync = (prior, keepUnlisted) => {
-    const picked = routeFromTarget(target.value);
+    const picked = target.value === "follow" ? null : routeFromTarget(target.value);
     const levels = picked ? effortLevelsFor(picked.provider, picked.model) : [];
     const shown = keepUnlisted && prior && !levels.includes(prior) ? [...levels, prior] : levels;
     effort.replaceChildren(selectOption("", t("classifier.effortDefault")), ...shown.map((level) => selectOption(level, level)));
@@ -2154,6 +2168,7 @@ function toggleSafeguards(enabled) {
 function classifierRowValue(stage) {
   const target = $(`#client-auto-classifier select[data-classifier="${stage}"]`);
   const effort = $(`#client-auto-classifier select[data-classifier-effort="${stage}"]`);
+  if (target && target.value === "follow") return "follow";
   const picked = target ? routeFromTarget(target.value) : null;
   if (!picked) return null;
   return effort && effort.value ? { ...picked, effort: effort.value } : picked;
@@ -3850,8 +3865,9 @@ function providerModelsPanel(name, provider) {
           const tag = modelEffortTag(model);
           const note = modelWindowNote(model, provider);
           const checks = checksHere && String(model.id).replace(/-\d{8}$/, "") === String(follows.model).replace(/-\d{8}$/, "");
-          return cell(labelOf(model), tag ? el("span", { class: `model-effort-tag ${model.effortLevels.length ? "has-effort" : "no-effort"}`, text: tag }) : null, [
-            el("span", { class: "cell-sub mono", text: model.id }),
+          const supplier = providerDisplayName(name, provider);
+          return cell(el("span", { class: "provider-model-name" }, [el("span", { class: "mono", text: model.id }), el("span", { class: "provider-model-supplier", text: supplier })]), tag ? el("span", { class: `model-effort-tag ${model.effortLevels.length ? "has-effort" : "no-effort"}`, text: tag }) : null, [
+            model.name && model.name !== model.id ? el("span", { class: "cell-sub", text: model.name }) : null,
             note ? el("span", { class: "cell-sub warn-text", text: note }) : null,
             checks ? el("span", { class: "cell-sub warn-text", text: t("providers.classifierFollows") }) : null,
           ], "provider-model-row");
@@ -5205,35 +5221,42 @@ function withSavedModelFields(models, saved, refreshedEfforts) {
 function modelChecklist(models, checked, options = {}) {
   models = [...models];
   const selected = new Map();
-  for (const model of models) if (checked.has(model.id)) selected.set(model.id, { id: model.id, name: labelOf(model), ...modelOverrideFields(model) });
+  for (const model of models) if (checked.has(model.id)) selected.set(model.id, { id: model.id, name: model.name || model.id, ...modelOverrideFields(model) });
   const wrap = el("div", { class: "model-picker" });
   const grid = el("div", { class: "model-checklist modal-checklist" });
   const note = el("div", { class: "small", text: "" });
   const search = models.length > 12 ? el("input", { type: "search", placeholder: t("providers.searchModels"), class: "model-search" }) : null;
-  const LIMIT = 36;
   function render() {
     const q = (search ? search.value : "").trim().toLowerCase();
-    const matches = models.filter((m) => !q || m.id.toLowerCase().includes(q) || labelOf(m).toLowerCase().includes(q));
+    const matches = models.filter((m) => !q || m.id.toLowerCase().includes(q) || (m.name || m.id).toLowerCase().includes(q));
     const pinned = matches.filter((m) => selected.has(m.id));
-    const rest = matches.filter((m) => !selected.has(m.id)).slice(0, Math.max(0, LIMIT - pinned.length));
+    const rest = matches.filter((m) => !selected.has(m.id));
     grid.replaceChildren();
     for (const model of [...pinned, ...rest]) {
       const input = el("input", { type: "checkbox", checked: selected.has(model.id) });
       input.dataset.model = model.id;
-      input.dataset.name = labelOf(model);
+      input.dataset.name = model.name || model.id;
       input.addEventListener("change", () => {
-        if (input.checked) selected.set(model.id, { id: model.id, name: labelOf(model), ...modelOverrideFields(model) });
+        if (input.checked) selected.set(model.id, { id: model.id, name: model.name || model.id, ...modelOverrideFields(model) });
         else selected.delete(model.id);
-        note.textContent = summary(matches.length);
+        note.textContent = summary();
       });
       const tag = modelEffortTag(model);
-      grid.appendChild(el("label", { class: "model-check", title: model.id }, [input, el("span", { text: labelOf(model) }), tag ? el("span", { class: `model-effort-tag ${model.effortLevels.length ? "has-effort" : "no-effort"}`, text: tag }) : null]));
+      // The full id is the model's name here — the form was opened for one provider, so a per-row
+      // supplier label would only repeat the page's title. The effort tag follows on the same line
+      // and the id wraps in full rather than being cut off beside it.
+      grid.appendChild(el("label", { class: "model-check", title: model.id }, [
+        input,
+        el("span", { class: "model-check-main" }, [
+          el("span", { class: "model-check-id", text: model.id }),
+          tag ? el("span", { class: "model-check-meta" }, [el("span", { class: `model-effort-tag ${model.effortLevels.length ? "has-effort" : "no-effort"}`, text: tag })]) : null,
+        ].filter(Boolean)),
+      ]));
     }
-    note.textContent = summary(matches.length);
+    note.textContent = summary();
   }
-  function summary(matchCount) {
-    const hidden = Math.max(0, matchCount - Math.min(matchCount, LIMIT));
-    return t("providers.modelsSummary", { selected: selected.size, total: models.length }) + (hidden > 0 ? " · " + t("providers.modelsHidden", { hidden }) : "");
+  function summary() {
+    return t("providers.modelsSummary", { selected: selected.size, total: models.length });
   }
   if (search) { search.addEventListener("input", render); wrap.appendChild(search); }
   wrap.append(grid, note);
@@ -5247,7 +5270,7 @@ function modelChecklist(models, checked, options = {}) {
       if (!id) return;
       if (!models.some((model) => model.id === id)) models.unshift({ id, name: id });
       const model = models.find((entry) => entry.id === id);
-      selected.set(id, { id, name: labelOf(model), ...modelOverrideFields(model) });
+      selected.set(id, { id, name: model.name || model.id, ...modelOverrideFields(model) });
       idInput.value = "";
       if (search) search.value = "";
       render();
@@ -5280,7 +5303,7 @@ function openAnthropicProviderForm(options) {
   const result = el("div", { class: "probe-result" });
   const probeButton = el("button", { class: "btn secondary", type: "button", text: t("providers.check") });
   const sourceLine = el("div", { class: "small" });
-  let foundModels = modelsOf(existing).length ? modelsOf(existing) : claudeModels.map((model) => ({ id: model.id, name: labelOf(model) }));
+  let foundModels = modelsOf(existing).length ? modelsOf(existing) : claudeModels.map((model) => ({ id: model.id, name: model.name || model.id }));
   let selected = new Set(existing ? modelsOf(existing).map((model) => model.id) : foundModels.map((model) => model.id));
   // What the checklist started with: a new provider's list is drawn from the fallback catalogue, and
   // a first live listing may fill in the rest only while the user has left that set as it was.
@@ -5288,7 +5311,7 @@ function openAnthropicProviderForm(options) {
   let listed = false;
   const modelArea = el("div", { class: "form-field" });
   function renderModels() {
-    const modelsBox = modelChecklist(foundModels, selected);
+    const modelsBox = modelChecklist(foundModels, selected, { provider: options.name || "anthropic" });
     // An API key's models are workers, not mapping choices: the mode hint below says so instead.
     modelArea.replaceChildren(...[el("span", { text: t("providers.models") }), auth.value === "api-key" ? null : hint(t("providers.modelsHelp")), el("small", { text: t("providers.effortLevels", { levels: "low · medium · high · max" }) }), modelsBox].filter(Boolean));
   }
@@ -5398,7 +5421,7 @@ function openGrokProviderForm(options) {
   let listed = false;
   const modelArea = el("div", { class: "form-field" });
   function renderModels(checked, help) {
-    modelArea.replaceChildren(el("span", { text: t("providers.models") }), hint(help || t("providers.modelsHelp")), modelChecklist(foundModels, checked, { allowCustom: true }));
+    modelArea.replaceChildren(el("span", { text: t("providers.models") }), hint(help || t("providers.modelsHelp")), modelChecklist(foundModels, checked, { allowCustom: true, provider: options.name }));
   }
   renderModels(currentChecked);
   // Fields this form has no control for (a home, a binary, a pinned version) go to the probe as saved.
@@ -5497,7 +5520,7 @@ function openAntigravityCliProviderForm(options) {
   let listed = false;
   const modelArea = el("div", { class: "form-field" });
   function renderModels(checked) {
-    modelArea.replaceChildren(el("span", { text: t("providers.models") }), hint(t("providers.modelsHelp")), modelChecklist(foundModels, checked, { allowCustom: false }));
+    modelArea.replaceChildren(el("span", { text: t("providers.models") }), hint(t("providers.modelsHelp")), modelChecklist(foundModels, checked, { allowCustom: false, provider: options.name }));
   }
   renderModels(new Set(initialSelection));
   async function runProbe() {
@@ -5613,7 +5636,7 @@ function openGoogleProviderForm(options) {
   const currentChecked = new Set(foundModels.map((model) => model.id));
   const modelArea = el("div", { class: "form-field" });
   function renderModels(checked, help) {
-    modelArea.replaceChildren(el("span", { text: t("providers.models") }), hint(help || t("providers.modelsHelp")), modelChecklist(foundModels, checked, { allowCustom: true }));
+    modelArea.replaceChildren(el("span", { text: t("providers.models") }), hint(help || t("providers.modelsHelp")), modelChecklist(foundModels, checked, { allowCustom: true, provider: options.name }));
   }
   renderModels(currentChecked);
   async function runProbe() {
@@ -5765,7 +5788,8 @@ function openCommandCodeProviderForm({ name, provider }) {
   const refresh = el("button", { class: "btn secondary", type: "button", text: t("providers.commandCodeRefresh") });
   const status = el("div", { class: "probe-result", role: "status" });
   const modelArea = el("div", { class: "form-field" });
-  let checklist = modelChecklist(modelsOf(provider), new Set(modelsOf(provider).map((model) => model.id)));
+  const commandCodeChecklist = (models) => modelChecklist(models, new Set(models.map((model) => model.id)), { provider: name });
+  let checklist = commandCodeChecklist(modelsOf(provider));
   let modelsRefreshed = false;
   // The checklist (probe result and checks) of each mode left behind, restored when it is switched back to.
   const modeModels = new Map();
@@ -5821,7 +5845,7 @@ function openCommandCodeProviderForm({ name, provider }) {
     let next = restored && restored.checklist;
     if (!next) {
       const saved = modelsOf(provider);
-      next = modelChecklist(saved, new Set(saved.map((model) => model.id)));
+      next = commandCodeChecklist(saved);
     }
     checklist.replaceWith(next);
     checklist = next;
@@ -5870,7 +5894,7 @@ function openCommandCodeProviderForm({ name, provider }) {
             catalog.set(model.id, model);
           }
         }
-        const next = modelChecklist(catalog.values(), new Set(selected.map((model) => model.id)));
+        const next = commandCodeChecklist([...catalog.values()]);
         checklist.replaceWith(next);
         checklist = next;
       }
@@ -6008,7 +6032,7 @@ function openProviderForm(options) {
   // Everything starts ticked only for a new provider. An existing one keeps its saved picks even
   // when that is none: treating "no models" as "not decided yet" re-ticked the whole fallback list
   // every time the form opened, and saving then declared all of them (2026-09-29, opencode-zen).
-  const checklistOptions = { allowCustom: !isChatgpt };
+  const checklistOptions = { allowCustom: !isChatgpt, provider: options.name || (isChatgpt ? "chatgpt" : isAnthropic ? "anthropic" : undefined) };
   const modelsBox = modelChecklist(foundModels, existing ? currentChecked : new Set(foundModels.map((model) => model.id)), checklistOptions);
   const providerEffortLevels = isChatgpt
     ? effortLevelsFor(options.name || "chatgpt", "gpt-5.6-terra")
@@ -6244,7 +6268,7 @@ function openProviderForm(options) {
       // so a save cannot drop it silently.
       const named = new Set(response.models.map((model) => model.id));
       foundModels = [...response.models, ...foundModels.filter((saved) => !named.has(saved.id))];
-      modelArea.querySelector(".model-picker").replaceWith(modelChecklist(foundModels, keep));
+      modelArea.querySelector(".model-picker").replaceWith(modelChecklist(foundModels, keep, { provider: options.name || "anthropic" }));
       modelArea.replaceChildren(
         el("span", { text: t("providers.models") }),
         hint(t("providers.modelsHelp")),
@@ -7304,7 +7328,7 @@ function modJudgeCard() {
     }
   }
   if (s.judge === "model") {
-    const models = modModels().map((model) => ({ value: model.model, label: `${model.name || model.model} · ${providerDisplayName(model.provider)}` }));
+    const models = modModels().map((model) => ({ value: model.model, label: `${model.model} · ${providerDisplayName(model.provider)}` }));
     rows.push(cell(t("mod.model"), models.length || s.judgeModel
       ? modSelect("judge-model", models, s.judgeModel, t("mod.model"), (judgeModel) => modPatch({ judgeModel }))
       : el("span", { text: modCap(t("mod.noModels")) }), modCap(t("mod.haikuFallback"))));
@@ -7326,7 +7350,7 @@ function modCacheCard() {
  * models grouped by provider. Values are model ids, as a worker's are.
  */
 function modCompactModelItems() {
-  const claude = ["haiku", "sonnet", "opus"].map((name) => ({ value: MOD_CLAUDE_IDS[name], label: `Claude ${modCap(name)}` }));
+  const claude = ["haiku", "sonnet", "opus"].map((name) => ({ value: MOD_CLAUDE_IDS[name], label: MOD_CLAUDE_IDS[name] }));
   const seen = new Set(claude.map((item) => item.value));
   const groups = new Map();
   // The Antigravity agent's models are offered too: it answers a compaction in a throwaway session.
@@ -7334,7 +7358,7 @@ function modCompactModelItems() {
     if (!model || model.judgeOnly || typeof model.model !== "string" || !model.model || seen.has(model.model)) continue;
     seen.add(model.model);
     if (!groups.has(model.provider)) groups.set(model.provider, []);
-    groups.get(model.provider).push({ value: model.model, label: model.name || model.model });
+    groups.get(model.provider).push({ value: model.model, label: model.model });
   }
   return [
     { value: "session", label: t("mod.compactSession") },
@@ -7385,14 +7409,21 @@ function modCompactCard() {
   const hint = outOfRange ? t("mod.compactAtRange") : modCap(t("mod.compactAtHint"));
   // A value written by hand for a model outranks the one above: say which models, and offer to drop them.
   const overrides = modState.compactOverrides;
-  const overrideNote = overrides.length ? [
-    el("span", { class: "cell-sub warn-text", "data-key": "compact-overrides", text: t("mod.compactOverrides", { models: overrides.map((item) => `${item.model} ${typeof item.value === "number" ? `${item.value / 1000}k` : item.value}`).join(", ") }) }),
+  const amount = (value) => (typeof value === "number" ? `${value / 1000}k` : value);
+  // An entry under Claude Code's own name for a model outranks the routed model's value: name both, and offer to drop just that one.
+  const shadows = overrides.filter((item) => Array.isArray(item.applies) && item.applies.length);
+  const shadowNotes = shadows.flatMap((item) => [
+    el("span", { class: "cell-sub warn-text", "data-key": `compact-shadow-${item.model}`, text: t("mod.compactShadow", { model: item.model, value: amount(item.value), models: item.applies.join(", ") }) }),
+    el("div", {}, [el("button", { type: "button", class: "btn secondary compact", "data-key": `compact-shadow-clear-${item.model}`, text: t("mod.compactShadowClear", { model: item.model }), onclick: (event) => { event.currentTarget.disabled = true; void clearCompactOverrides([{ model: item.model, value: item.value }]); } })]),
+  ]);
+  const overrideNote = overrides.length > shadows.length || overrides.length > 1 ? [
+    el("span", { class: "cell-sub warn-text", "data-key": "compact-overrides", text: t("mod.compactOverrides", { models: overrides.map((item) => `${item.model} ${amount(item.value)}`).join(", ") }) }),
     el("div", {}, [el("button", { type: "button", class: "btn secondary compact", "data-key": "compact-overrides-clear", text: t("mod.compactOverridesClear"), onclick: (event) => { event.currentTarget.disabled = true; void clearCompactOverrides(overrides.map((item) => ({ model: item.model, value: item.value }))); } })]),
   ] : [];
   return modCard("compact", t("mod.compaction"), t("mod.compactionBlurb"), [modSection(null, [
     cell(t("mod.compactModel"), modSelect("compact-model", modCompactModelItems(), s.compactModel, t("mod.compactModel"), (compactModel) => modPatch({ compactModel })), null, "wide"),
     modCompactChoices(s),
-    cell(t("mod.compactAt"), el("div", { class: "mode-until compact-at" }, [preset, custom]), [el("span", { class: outOfRange ? "cell-sub warn-text" : "cell-sub", text: hint }), ...overrideNote], "wide"),
+    cell(t("mod.compactAt"), el("div", { class: "mode-until compact-at" }, [preset, custom]), [el("span", { class: outOfRange ? "cell-sub warn-text" : "cell-sub", text: hint }), ...shadowNotes, ...overrideNote], "wide"),
     // Claude Code's own `idleCompaction` follows this toggle alone. A chat whose keep-warm will hold its
     // cache skips the idle summary inside the mod, so the second caption says that, always (not only
     // while the global keep-warm is on: the flame switches it per chat).

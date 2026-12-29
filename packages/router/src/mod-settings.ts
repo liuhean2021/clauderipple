@@ -8,6 +8,7 @@ import { withFileLock, writeJsonAtomic } from "./locked-file.ts";
 import { readOwners, type OwnerStore } from "../../cli/src/owners.ts";
 import { MOD_SETTINGS_SCHEMA_VERSION, hadRetiredRouting, normalizeSettings } from "../../mod/hooks/settings.ts";
 import type { ModSettingsSnapshot } from "../../mod/types/index.d.ts";
+import { compactEntryKey } from "../../cli/src/compact-windows.ts";
 
 export const MAX_MOD_SETTINGS_BYTES = 64 * 1024;
 
@@ -155,7 +156,7 @@ export function writeAutoCompactWindow(tokens: number | null): void {
 }
 
 /** A hand-written per-model `autoCompactWindow` that outranks the global one (the number, or any other value as written, shown as text). */
-export type CompactOverride = { model: string; value: number | string };
+export type CompactOverride = { model: string; value: number | string; applies?: string[] };
 export const MAX_CLEAR_COMPACT_OVERRIDES = 500;
 const MAX_MODEL_ID_LENGTH = 200;
 
@@ -176,8 +177,13 @@ function unownedCompactOverrides(settings: Record<string, unknown>, store: Owner
   for (const [id, entry] of Object.entries(settings.modelSettings)) {
     if (!object(entry)) continue;
     const value = entry.autoCompactWindow;
-    if (value === undefined || ownedCompactValue(store, id, value) || (global !== null && value === global)) continue;
-    found.push({ model: id, value: typeof value === "number" || typeof value === "string" ? value : JSON.stringify(value) });
+    if (value === undefined || ownedCompactValue(store, id, value)) continue;
+    // Routed models Claude Code reads under this entry although ClaudeRipple wrote them a value of their own.
+    const applies = Object.entries(settings.modelSettings).filter(([other, written]) =>
+      other !== id && object(written) && written.autoCompactWindow !== value && ownedCompactValue(store, other, written.autoCompactWindow) && compactEntryKey(other, settings) === id,
+    ).map(([other]) => other).sort();
+    if (global !== null && value === global && !applies.length) continue;
+    found.push({ model: id, value: typeof value === "number" || typeof value === "string" ? value : JSON.stringify(value), ...(applies.length ? { applies } : {}) });
   }
   return found.sort((a, b) => (a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
 }

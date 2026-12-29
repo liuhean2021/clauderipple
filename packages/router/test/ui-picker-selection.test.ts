@@ -849,6 +849,7 @@ test('a model with no known window says so on its provider, naming the fallback 
   const panel = new Function('el', 'cell', 'section', 't', 'modelsOf', 'labelOf', 'modelEffortTag', 'openProviderForm', `
     let currentConfig = { cli: { autoCompactWindow: 258400 } }, pickerContextWindows = { windows: {}, catalogWindows: { 'gpt-6.1-sol': 475000 } };
     const formatNumber = value => value.toLocaleString('en-US');
+    const providerDisplayName = (name, provider) => (provider && provider.label) || name;
     // The classifier note on the Sonnet 5 row has its own test (ui-auto-classifier.test.ts).
     const classifierFollowsTo = () => null, CLASSIFIER_ASKS = 'claude-sonnet-5';
     ${block('function discoveredContextWindow(', 'let currentConfig =')}
@@ -880,6 +881,7 @@ test('a model with no known window says so on its provider, naming the fallback 
   const bare = new Function('el', 'cell', 'section', 't', 'modelsOf', 'labelOf', 'modelEffortTag', 'openProviderForm', `
     let currentConfig = { cli: {} }, pickerContextWindows = { windows: {}, catalogWindows: {} };
     const formatNumber = value => value.toLocaleString('en-US');
+    const providerDisplayName = (name, provider) => (provider && provider.label) || name;
     // The classifier note on the Sonnet 5 row has its own test (ui-auto-classifier.test.ts).
     const classifierFollowsTo = () => null, CLASSIFIER_ASKS = 'claude-sonnet-5';
     ${block('function discoveredContextWindow(', 'let currentConfig =')}
@@ -887,7 +889,10 @@ test('a model with no known window says so on its provider, naming the fallback 
     return providerModelsPanel;
   `)(el, cell, section, (key: string) => key, (provider: { models: unknown[] }) => provider.models, (model: { id: string }) => model.id, () => null, () => {}) as typeof panel;
   const single = bare('hive', { models: [{ id: 'jev-1.13' }] });
-  assert.deepEqual((single.children[0]!.children[0]!.attrs.sub as NoteNode[]).map((node) => node.attrs.text), ['jev-1.13', 'providers.windowUnknownNoFallback']);
+  // The label shows the full id (with the supplier beside it); an unnamed model repeats no id.
+  const rowLabel = single.children[0]!.children[0]!.attrs.label as NoteNode;
+  assert.deepEqual(rowLabel.children.map((node) => node.attrs.text), ['jev-1.13', 'hive']);
+  assert.deepEqual((single.children[0]!.children[0]!.attrs.sub as NoteNode[]).map((node) => node.attrs.text), ['providers.windowUnknownNoFallback']);
 });
 
 // models.dev files no Mythos, and the router no longer writes the account list's window into the
@@ -909,6 +914,7 @@ test('a native Claude model on a Claude Code provider takes its window from the 
   const panel = new Function('el', 'cell', 'section', 't', 'modelsOf', 'labelOf', 'modelEffortTag', 'openProviderForm', `
     let currentConfig = { cli: { autoCompactWindow: 200000 } }, pickerContextWindows = { windows: { 'claude-mythos-5-2': 1000000, 'claude-haiku-4-5': 200000 }, catalogWindows: {} };
     const formatNumber = value => value.toLocaleString('en-US');
+    const providerDisplayName = (name, provider) => (provider && provider.label) || name;
     // The classifier note on the Sonnet 5 row has its own test (ui-auto-classifier.test.ts).
     const classifierFollowsTo = () => null, CLASSIFIER_ASKS = 'claude-sonnet-5';
     ${block('function discoveredContextWindow(', 'let currentConfig =')}
@@ -1303,9 +1309,9 @@ test('the order card lists the added models only, and one model has no order to 
   const card = orderCardHarness(['claude-opus-5-5', 'a', 'b', 'c']);
   card.ui.render(true);
   assert.equal(card.h.card.hidden, false);
-  assert.deepEqual(card.names(), ['A', 'B', 'C'], 'a Claude model the app lists itself keeps its own place there');
-  assert.equal(card.button('slots.pickerMoveUp:A').disabled, true);
-  assert.equal(card.button('slots.pickerMoveDown:C').disabled, true);
+  assert.deepEqual(card.names(), ['a', 'b', 'c'], 'a Claude model the app lists itself keeps its own place there');
+  assert.equal(card.button('slots.pickerMoveUp:a').disabled, true);
+  assert.equal(card.button('slots.pickerMoveDown:c').disabled, true);
   card.ui.render(false);
   assert.equal(card.h.card.hidden, true, 'picker mode off');
   const single = orderCardHarness(['claude-opus-5-5', 'a']);
@@ -1316,21 +1322,21 @@ test('the order card lists the added models only, and one model has no order to 
 test('a move shows the new order at once, saves it as a reorder only, and focus stays on the moved row', () => {
   const card = orderCardHarness(['a', 'b', 'c']);
   card.ui.render(true);
-  card.button('slots.pickerMoveDown:A').click();
-  assert.deepEqual(card.names(), ['B', 'A', 'C']);
+  card.button('slots.pickerMoveDown:a').click();
+  assert.deepEqual(card.names(), ['b', 'a', 'c']);
   assert.deepEqual(card.ui.pending(), ['b', 'a', 'c']);
   assert.deepEqual(card.h.saves, [false], 'a reorder leaves the ticks alone');
-  assert.equal(card.doc.activeElement, card.button('slots.pickerMoveDown:A'));
+  assert.equal(card.doc.activeElement, card.button('slots.pickerMoveDown:a'));
   // At the end of the list the arrow that was pressed is disabled; focus moves to the other one.
-  card.button('slots.pickerMoveDown:A').click();
-  assert.deepEqual(card.names(), ['B', 'C', 'A']);
-  assert.equal(card.doc.activeElement, card.button('slots.pickerMoveUp:A'));
+  card.button('slots.pickerMoveDown:a').click();
+  assert.deepEqual(card.names(), ['b', 'c', 'a']);
+  assert.equal(card.doc.activeElement, card.button('slots.pickerMoveUp:a'));
   // A failed save puts the stored order back; focus stays on A's arrows through that rebuild —
   // on the one still usable now that A is first again.
   card.ui.drop();
   card.ui.render(true);
-  assert.deepEqual(card.names(), ['A', 'B', 'C']);
-  assert.equal(card.doc.activeElement, card.button('slots.pickerMoveDown:A'));
+  assert.deepEqual(card.names(), ['a', 'b', 'c']);
+  assert.equal(card.doc.activeElement, card.button('slots.pickerMoveDown:a'));
 });
 
 test('a tick saved with no reorder waiting keeps an order another window stored meanwhile', async () => {

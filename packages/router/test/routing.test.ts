@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULTS, type Config } from "../src/config.ts";
-import { continuesTranslatedTurn, decide, declaredBy, markerOverride, qualifiedModel, requestKind, resolve, rewriteBody } from "../src/routing.ts";
+import { continuesTranslatedTurn, decide, declaredBy, markerOverride, qualifiedModel, requestKind, resolve, rewriteBody, refusesSecondCheck } from "../src/routing.ts";
 import { injectBootstrap } from "../src/bootstrap.ts";
 import { withAgentAliases } from "../src/agents.ts";
 
@@ -132,6 +132,50 @@ test("each side of the Auto mode classifier is the operator's choice, ordinary r
   const restOnly = { provider: "chatgpt", model: "gpt-6-luna", stage1: "native" as const };
   assert.equal(target(restOnly, "claude-sonnet-5", stage1), "ordinary");
   assert.equal(target(restOnly, "claude-sonnet-5", stage2), "chatgpt/gpt-6-luna");
+});
+
+test("a follow row routes the classifier where the request's conversation model went", () => {
+  const system = classifierSystem;
+  const stage1 = { system, ...body("x"), max_tokens: 64, stop_sequences: ["</block>"] };
+  const stage2 = { system, ...body("x"), max_tokens: 8192 };
+  const providers = {
+    ...cfg.providers,
+    pool: { type: "anthropic" as const, auth: "claude-code" as const, accountPool: true },
+    third: { type: "anthropic-compatible" as const, url: "http://127.0.0.1:8788" },
+  };
+  const hint = (target: unknown) => ({ ...stage2, clauderipple_follow: target });
+  const target = (settings: NonNullable<Config["autoModeClassifier"]>, request: unknown, withPool = false) => {
+    const p: Record<string, unknown> = { ...providers };
+    if (!withPool) delete p.pool;
+    const r = resolve("claude-sonnet-5", request, { ...cfg, providers: p as Config["providers"], autoModeClassifier: settings });
+    return r ? `${r.provider}/${r.model}${r.effort ? "@" + r.effort : ""}` : "ordinary";
+  };
+
+  // Both stages follow: a third-party conversation model goes there, its effort too.
+  const follow = { follow: true };
+  assert.equal(target(follow, hint({ provider: "third", model: "worker", effort: "high" })), "third/worker@high");
+  assert.equal(target({ follow: true, stage1: "follow" }, { ...stage1, clauderipple_follow: { provider: "third", model: "worker" } }), "third/worker");
+
+  // A Claude conversation model (provider null) is the native pool when one is on; without a pool it
+  // passes through, as the CLI's own request would.
+  assert.equal(target(follow, hint({ provider: null, model: "claude-sonnet-5-6" })), "ordinary", "no pool: ordinary routing");
+  assert.equal(target(follow, hint({ provider: null, model: "claude-sonnet-5-6" }), true), "pool/claude-sonnet-5-6");
+
+  // Nothing known about the conversation: ordinary routing, never a guessed model.
+  assert.equal(target(follow, stage2), "ordinary");
+  assert.equal(target(follow, { ...stage2, clauderipple_follow: null }), "ordinary");
+  assert.equal(target(follow, { ...stage2, clauderipple_follow: { provider: "third" } }), "ordinary", "no model");
+
+  // One stage follows, the other keeps its row.
+  assert.equal(target({ provider: "chatgpt", model: "gpt-6-luna", stage1: "follow" }, { ...stage1, clauderipple_follow: { provider: "third", model: "worker" } }), "third/worker");
+  assert.equal(target({ provider: "chatgpt", model: "gpt-6-luna", stage1: "follow" }, hint({ provider: "third", model: "worker" })), "chatgpt/gpt-6-luna");
+  assert.equal(target({ provider: "chatgpt", model: "gpt-6-luna", follow: true, stage1: { provider: "chatgpt", model: "gpt-6-astra" } }, stage1), "chatgpt/gpt-6-astra", "a pinned first stage stays");
+  assert.equal(target({ provider: "chatgpt", model: "gpt-6-luna", follow: true, stage1: { provider: "chatgpt", model: "gpt-6-astra" } }, hint({ provider: "third", model: "worker" })), "third/worker");
+
+  // rewriteBody removes the hint so it never reaches the provider.
+  const rewritten = { ...stage2, clauderipple_follow: { provider: "third", model: "worker" } } as Record<string, unknown>;
+  rewriteBody(rewritten, { provider: "third", model: "worker", effort: undefined, tag: "", kind: "auto-mode-classifier", asked: "claude-sonnet-5" }, {});
+  assert.equal("clauderipple_follow" in rewritten, false);
 });
 
 test("unmapped claude model passes through", () => {
@@ -438,11 +482,13 @@ test("bootstrap supplies missing descriptions without changing existing options 
   const before = structuredClone(configured);
   const existing = [{ model: "native", name: "Native", description: "Upstream description", disabled_reason: "Unavailable" }];
   const out = JSON.parse(injectBootstrap(Buffer.from(JSON.stringify({ additional_model_options: existing })), configured, []).toString());
+  // Each routed model is listed by its full id and supplier; the provider's own friendly name is
+  // what the dashboard keeps, not what Claude Code reads. A missing description repeats that name.
   assert.deepEqual(out.additional_model_options, [
     ...existing,
-    { model: "gpt-default", name: "Default description", contextWindow: 400_000, description: "Default description" },
-    { model: "gpt-described", name: "Display name", description: "Explicit description" },
-    { model: "gpt-empty", name: "Empty description", description: "" },
+    { model: "gpt-default", name: "gpt-default · chatgpt", contextWindow: 400_000, description: "gpt-default · chatgpt" },
+    { model: "gpt-described", name: "gpt-described · chatgpt", description: "Explicit description" },
+    { model: "gpt-empty", name: "gpt-empty · chatgpt", description: "" },
   ]);
   assert.equal(out.auto_compact_windows["gpt-default"], 400_000);
   assert.deepEqual(configured, before, "bootstrap normalization does not mutate the config");
@@ -509,8 +555,8 @@ test("bootstrap injects agent-file model ids (with @effort) when their base is r
   const cfg = { ...DEFAULTS, providers: {}, routes: {}, aliases: {}, direct: [{ prefix: "gpt-", provider: "chatgpt" }], cli: { extraModels: [{ model: "gpt-5.6-terra", name: "GPT-5.6 Terra" }] } } as unknown as Config;
   const out = JSON.parse(injectBootstrap(Buffer.from("{}"), cfg, [dir]).toString()) as { additional_model_options: { model: string; name: string; description: string }[] };
   assert.deepEqual(out.additional_model_options.map((m) => m.model), ["gpt-5.6-terra", "gpt-5.6-terra@high"]);
-  assert.equal(out.additional_model_options[1]!.name, "GPT-5.6 Terra · high");
-  assert.deepEqual(out.additional_model_options.map((m) => m.description), ["GPT-5.6 Terra", "GPT-5.6 Terra · high"]);
+  assert.equal(out.additional_model_options[1]!.name, "gpt-5.6-terra · chatgpt · high");
+  assert.deepEqual(out.additional_model_options.map((m) => m.description), ["gpt-5.6-terra · chatgpt", "gpt-5.6-terra · chatgpt · high"]);
 });
 
 test("a dated model id matches its undated mapping", () => {
@@ -745,4 +791,9 @@ test("the pool does not take what a rule, a slot or a provider prefix already de
   assert.deepEqual([marked.provider, marked.model, marked.effort], ["pool", "claude-sonnet-5-5", "low"], "a Claude worker's marker target goes to the pool too");
   const unresolved = decide("claude-opus-5", body("[[ripple: standard]] go"), withRules, "turn", true).route!;
   assert.deepEqual([unresolved.provider, unresolved.model], ["pool", "claude-opus-5"], "a delegation marker no model answers leaves the Claude model as it was, now on the pool");
+});
+
+test("only Anthropic's own models that refuse the second check are kept from it", () => {
+  for (const id of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5", "claude-opus-5-5-20260901", "cursor/claude-opus-5-5@1m"]) assert.equal(refusesSecondCheck(id), true, id);
+  for (const id of ["cursor/claude-opus-5-6@1m", "claude-sonnet-5", "claude-opus-4-8", "gpt-test"]) assert.equal(refusesSecondCheck(id), false, id);
 });

@@ -10,7 +10,7 @@
 //   placed by its own prefix rule or its one declaring provider. A slot ignores it.
 //   Quoted anywhere else, a marker is prose (issue #13).
 
-import type { Config } from "./config.ts";
+import type { ClassifierTarget, Config } from "./config.ts";
 import { bareOwners, claudePoolProvider, ingressOnly, modelBase, qualifiedModel, rawDeclaredBy, soleOwner, splitModelEffort } from "./targets.ts";
 export { qualifiedModel, declaredBy, pinnedModel } from "./targets.ts";
 import { isWebFetchRequest } from "./webfetch.ts";
@@ -127,6 +127,45 @@ export function isSmallFastSideRequest(
 
 export type Decision = { route: Resolved; refusal: null } | { route: null; refusal: string | null };
 
+// The API's safeguards refuse the second stage on these (ARCHITECTURE §2), and the engine turns
+// that refusal into a block, so a "follow" row does not take its second check to them.
+const REFUSES_SECOND_CHECK = new Set(["claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5"]);
+export function refusesSecondCheck(model: string): boolean {
+  const name = model.slice(model.lastIndexOf("/") + 1).toLowerCase().replace(/@[^@]*$|\[1m\]$/, "").replace(/-\d{8}$/, "");
+  return REFUSES_SECOND_CHECK.has(name);
+}
+
+/** Where a conversation's latest model turn went, for a classifier row set to "follow". */
+export type FollowTarget = {
+  provider: string | null;
+  model: string;
+  effort?: string;
+  /** The classifier's session: the proxy's conversation scope is the session alone. */
+  session?: string;
+};
+
+/**
+ * Where a conversation's latest model turn went, for a classifier row set to "follow". The proxy
+ * keeps that per session and hands it in beside the classifier request, never on the wire.
+ */
+export function followTarget(body: unknown, cfg: Config): FollowTarget | null {
+  const raw = (body as { clauderipple_follow?: unknown } | null)?.clauderipple_follow;
+  if (!raw || typeof raw !== "object") return null;
+  const { provider, model, effort, session } = raw as Record<string, unknown>;
+  if (provider !== null && typeof provider !== "string") return null;
+  if (typeof model !== "string" || !model) return null;
+  if (effort !== undefined && typeof effort !== "string") return null;
+  let resolvedProvider = provider;
+  if (resolvedProvider === null) {
+    // A conversation model nothing routes (an official Claude model): the native pool when it is on,
+    // as `pooled` below would for the request itself.
+    const pool = claudePoolProvider(cfg);
+    if (!pool || !model.startsWith("claude-")) return null;
+    resolvedProvider = pool;
+  }
+  return { provider: resolvedProvider, model, ...(effort ? { effort } : {}), ...(typeof session === "string" && session ? { session } : {}) };
+}
+
 /** How much of a stored account's local id a pinned model id names; enough to tell accounts apart. */
 export const ACCOUNT_PIN_CHARS = 8;
 
@@ -214,15 +253,31 @@ export function decide(model: unknown, body: unknown, cfg: Config, kind: Request
   if (cfg.autoModeClassifier && kind === "auto-mode-classifier") {
     const settings = cfg.autoModeClassifier;
     const stage1 = settings.stage1 !== undefined && isClassifierStage1(body);
-    const target = stage1 ? settings.stage1 : settings;
-    // A side left out, or a first stage set to "native", falls through to the ordinary routing
-    // below, exactly as if the setting were absent.
-    if (target !== "native" && target?.provider !== undefined && target.model !== undefined) {
+    const target: unknown = stage1 ? settings.stage1 : settings;
+    // "follow" goes where this conversation's own model went (the classifier's session): a third-party
+    // provider's model, or the native pool for a Claude one, or nothing known (pass through, as the
+    // CLI's own request does). It never recurses: the followed request is an ordinary turn.
+    const follow = target === "follow" || (!stage1 && (target as { follow?: unknown } | undefined)?.follow === true);
+    if (follow) {
+      const conversation = followTarget(body, cfg);
+      if (conversation && conversation.provider && (isClassifierStage1(body) || !refusesSecondCheck(conversation.model))) {
+        return routed({
+          provider: conversation.provider,
+          model: conversation.model,
+          effort: conversation.effort,
+          tag: `${model}->${conversation.model} (auto-mode classifier, follows conversation${stage1 ? ", stage 1" : ""})`,
+        });
+      }
+    }
+    // A side left out, a first stage set to "native", or "follow" with no known conversation model
+    // falls through to the ordinary routing below, exactly as if the setting were absent.
+    else if (target !== "native" && (target as typeof settings | undefined)?.provider !== undefined && (target as typeof settings).model !== undefined) {
+      const pinned = target as Partial<ClassifierTarget>;
       return routed({
-        provider: target.provider,
-        model: target.model,
-        effort: target.effort,
-        tag: `${model}->${target.model} (auto-mode classifier${stage1 ? ", stage 1" : ""})`,
+        provider: pinned.provider!,
+        model: pinned.model!,
+        effort: pinned.effort,
+        tag: `${model}->${pinned.model} (auto-mode classifier${stage1 ? ", stage 1" : ""})`,
       });
     }
   }
@@ -410,6 +465,8 @@ export function isClassifierStage1(body: unknown): boolean {
 
 /** Apply a resolution to a parsed Messages request body (mutates and returns it). */
 export function rewriteBody(json: Record<string, unknown>, r: Resolved, effortClamp: Record<string, string>): Record<string, unknown> {
+  // The proxy's own classifier hint for a "follow" row, never part of the Messages API body.
+  delete json.clauderipple_follow;
   json.model = r.model;
   const oc = { ...((json.output_config as Record<string, unknown> | undefined) ?? {}) };
   if (r.effort) oc.effort = r.effort;

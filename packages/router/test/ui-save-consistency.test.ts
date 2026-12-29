@@ -566,3 +566,38 @@ test('saving refreshed ACP effort levels keeps other measured fields and custom 
   const stale = { models: [{ id: 'a', effortLevels: [] }] };
   assert.deepEqual(merge([{ id: 'a', effortLevels: ['low', 'high'] }], stale)[0].effortLevels, ['low', 'high'], 'an empty saved ladder yields to the list');
 });
+
+test('the model checklist draws every model, the ticked ones first', () => {
+  const el = (tag: string, attrs: Record<string, unknown> = {}, children: unknown[] = []) => ({
+    tag,
+    value: '',
+    listeners: {} as Record<string, (() => void)[]>,
+    ...attrs,
+    children: children.filter(Boolean) as any[],
+    dataset: {} as Record<string, string>,
+    addEventListener(name: string, fn: () => void) { (this.listeners[name] ??= []).push(fn); },
+    appendChild(node: unknown) { this.children.push(node); },
+    append(...nodes: unknown[]) { this.children.push(...nodes); },
+    replaceChildren(...nodes: unknown[]) { this.children = [...nodes]; },
+  });
+  const checklist = new Function('el', 't', 'labelOf', 'modelEffortTag', 'modelOverrideFields', 'providerDisplayName', 'providerEntry', `
+    ${block('function modelChecklist(', 'function anthropicSourceText(')}
+    return modelChecklist;
+  `)(el, (key: string) => key, (model: { id: string }) => model.id, () => '', () => ({}), (name: string, provider: { label?: string }) => provider?.label ?? name, () => undefined);
+  const models = Array.from({ length: 118 }, (_, i) => ({ id: `m${i}` }));
+  const picker = checklist(models, new Set(['m117']));
+  const grid = picker.children.find((node: any) => String(node.class).startsWith('model-checklist'));
+  assert.equal(grid.children.length, 118);
+  assert.equal(grid.children[0].title, 'm117');
+  const texts = (node: any): string[] => [...(typeof node.text === "string" ? [node.text] : []), ...(node.children || []).flatMap(texts)];
+  // The stub keeps an element's own id label as a text child of the model-check-main span.
+  assert.deepEqual(texts(grid.children[0]).filter((t) => t !== 'm117'), [], 'a row of a provider form names only the id');
+  assert.ok(texts(grid.children[0]).includes('m117'), 'the id is the row label');
+  // No supplier label is drawn per row: the form was opened for one provider already.
+  assert.equal(grid.children[0].children.some((node: any) => String(node.class).includes("model-check-provider")), false);
+  // A row still carries the full id in its tooltip, and a search by id filters.
+  const search = picker.children.find((node: any) => node.tag === "input");
+  search.value = 'm11';
+  search.listeners.input[0]();
+  assert.ok(grid.children.length > 0 && grid.children.length < 118, 'searching by id keeps the matching rows');
+});

@@ -8,10 +8,11 @@ import os from "node:os";
 import path from "node:path";
 import type { Config } from "./config.ts";
 import { agentAliases, savedWorkerAgents } from "./agents.ts";
+import { cliModelKey, isClaudeName } from "./cli-model-key.ts";
 import { isJudgeOnlyModel, isOrchestratorModel } from "./model-policy.ts";
 import { qualifiedModel } from "./routing.ts";
 import { modelBase, splitModelEffort } from "./targets.ts";
-import { chatPickerModels, pickerWindowOverride, providerModelWindow, resolvedModelWindow } from "./picker.ts";
+import { chatPickerModels, modelDisplayName, pickerWindowOverride, providerModelWindow, resolvedModelWindow } from "./picker.ts";
 import { chatgptModelWindow } from "./providers/chatgpt/windows.ts";
 
 export const BOOTSTRAP_PATH = "/api/claude_cli/bootstrap";
@@ -94,7 +95,13 @@ export function bootstrapModels(cfg: Config, agentDirs?: string[]): ReturnType<t
       // A window the operator set on the picker entry wins; otherwise the live catalogue wins over
       // both the copied entry value and the provider's stored value (§4, 2026-10-30).
       const window = pickerWindowOverride({ ...cfg, aliases }, base ?? id) ?? chatgptModelWindow({ ...cfg, aliases }, base ?? id) ?? named?.contextWindow ?? providerModelWindow({ ...cfg, aliases }, base ?? id);
-      return { model: id, name: `${named?.name ?? base}${effort ? ` · ${effort}` : ""}`, ...(window ? { contextWindow: window } : {}) };
+      // The entry is always an explicit effort choice the agent makes (`@high`): its label is the
+      // full id, the supplier, and that effort, the same shape every other routed model reads
+      // (picker.ts modelDisplayName), with the extra "· effort" the agent file asked for.
+      const labeled = modelDisplayName(cfg, id);
+      // The display name peaks on the base id; the agent's own effort suffix rides after it.
+      const shown = effort && !labeled.endsWith(` · ${effort}`) ? `${labeled} · ${effort}` : labeled;
+      return { model: id, name: shown, ...(window ? { contextWindow: window } : {}) };
     });
   // The Orchestrator models agent files name are only the kept workers' (`agentModelIds`). Taken from
   // the agent files, not from `fromAgents`: a model also saved in `cli.extraModels` is deduplicated out
@@ -137,6 +144,15 @@ export function injectBootstrap(body: Buffer, cfg: Config, agentDirs?: string[])
   if (anyWindow) {
     const acw = { ...((j.auto_compact_windows as Record<string, number> | undefined) ?? {}) };
     for (const [id, window] of Object.entries(windows)) acw[id] = Math.min(window, CLI_WINDOW_MAX);
+    // Claude Code looks a window up under its own name for the model. A native Claude name is
+    // left alone: a routed model's figure there would replace the real model's.
+    const byName: Record<string, number> = {};
+    for (const [id, window] of Object.entries(windows)) {
+      const key = cliModelKey(id);
+      if (isClaudeName(key)) continue;
+      byName[key] = Math.min(window, byName[key] ?? CLI_WINDOW_MAX);
+    }
+    Object.assign(acw, byName);
     j.auto_compact_windows = acw;
   }
   return Buffer.from(JSON.stringify(j));

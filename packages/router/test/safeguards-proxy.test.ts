@@ -28,6 +28,10 @@ type PoolAnswer = { status: number; headers?: Record<string, string> };
 
 /** A routed backend that answers a turn with one tool call and answers review calls from `verdicts`. */
 async function rig(options: {
+  /** A review call that goes to a "worker" model (a followed row): handled as the judge too. */
+  judgeAlso?: string;
+  /** The classifier setting as given, without the router's own config validation of it. */
+  classifierRaw?: boolean;
   judgeStatus?: number; judgeDelayMs?: number; safeguards?: boolean; classifier?: Config["autoModeClassifier"] | null;
   stage1Flags?: boolean; secondFlags?: boolean; routes?: Config["routes"]; providers?: Config["providers"];
   local?: Partial<CompatProvider>; judge?: (stage: number, headers: http.IncomingHttpHeaders) => { status?: number; text?: string } | undefined;
@@ -62,7 +66,7 @@ async function rig(options: {
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
     req.on("end", () => {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
-      if (String(body.model).startsWith("judge")) {
+      if (String(body.model).startsWith("judge") || (options.judgeAlso && String(body.model) === options.judgeAlso)) {
         const system = JSON.stringify(body.system);
         const stage = system.includes("Second pass") ? 2 : 1;
         reviews.push({ stage, model: String(body.model) });
@@ -119,6 +123,8 @@ async function rig(options: {
     });
   });
   const originCalls: { token: string; body: Record<string, unknown> }[] = [];
+  /** Requests the router passed through to Anthropic unwritten and unrouted (a native classifier). */
+  const originBodies: Record<string, unknown>[] = [];
   const origin = https.createServer({ key: leaf.keyPem, cert: leaf.certPem }, (req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -134,6 +140,7 @@ async function rig(options: {
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "p", type: "message", role: "assistant", content: [{ type: "text", text }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }));
         return;
       }
+      if (!options.pool) originBodies.push(JSON.parse(raw) as Record<string, unknown>);
       nativeTurns.push(raw);
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "n", type: "message", role: "assistant", content: [{ type: "text", text: "native" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }));
     });
@@ -152,7 +159,9 @@ async function rig(options: {
     ...(options.safeguards ? { autoModeSafeguards: true } : {}),
     ...(options.classifier === null ? {} : options.classifier ? { autoModeClassifier: options.classifier } : { autoModeClassifier: { provider: "local", model: "judge" } }),
   };
+  if (options.classifierRaw) delete cfg.autoModeClassifier;
   assert.deepEqual(validate(cfg), []);
+  if (options.classifierRaw && options.classifier) cfg.autoModeClassifier = options.classifier;
   const log = new Logger(path.join(home, "router.log"), 1e6, 1, false);
   const requests = new RequestLog(path.join(home, "requests.jsonl"));
   const agent = new https.Agent({ ca: ca.certPem, lookup: (_host, _options, cb) => cb(null, [{ address: "127.0.0.1", family: 4 }]) });
@@ -166,7 +175,7 @@ async function rig(options: {
     claudeCodeCredentialReaders: { keychain: () => null, credentialsFile: () => null },
   });
   await proxy.listen();
-  async function send(body: Record<string, unknown>, dropWhen?: Promise<void>): Promise<string> {
+  async function send(body: Record<string, unknown>, dropWhen?: Promise<void>, session = "main", extraHeaders = ""): Promise<string> {
     const socket = net.connect(port, "127.0.0.1");
     await new Promise<void>((resolve, reject) => { socket.once("connect", resolve); socket.once("error", reject); });
     socket.write("CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n");
@@ -181,19 +190,51 @@ async function rig(options: {
       secure.once("error", reject);
       secure.setTimeout(10000, () => { secure.destroy(); reject(new Error("no response")); });
     });
-    secure.write(`POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-claude-code-session-id: main\r\naccept-encoding: gzip\r\nauthorization: Bearer original\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(raw)}\r\n\r\n${raw}`);
+    secure.write(`POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-claude-code-session-id: ${session}\r\n${extraHeaders}accept-encoding: gzip\r\nauthorization: Bearer original\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(raw)}\r\n\r\n${raw}`);
     if (dropWhen) { await dropWhen; secure.destroy(); socket.destroy(); response.catch(() => {}); return ""; }
     const text = await response;
     secure.destroy();
     return text;
   }
   return {
-    reviews, turns, turnEncodings, nativeTurns, originCalls, send, proxy, judgeStart, cancelled: () => cancelled, logText: async () => { await flushAppendWriters(); return fs.readFileSync(path.join(home, "router.log"), "utf8"); },
+    reviews, turns, turnEncodings, nativeTurns, originCalls, originBodies, send, proxy, judgeStart, cancelled: () => cancelled, logText: async () => { await flushAppendWriters(); return fs.readFileSync(path.join(home, "router.log"), "utf8"); },
     stop: async () => { proxy.close(); agent.destroy(); await Promise.all([backend, origin].map((server) => new Promise<void>((resolve) => server.close(() => resolve())))); fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); },
   };
 }
 
-const turn = (extra: Record<string, unknown> = {}) => ({ model: "claude-opus-5-5", max_tokens: 1000, stream: true, safeguards: ASK, messages: [{ role: "user", content: "list files" }], ...extra });
+/** One routed turn (model "worker") and a CLI classifier request (two stages, streaming off). */
+async function classifyAfterTurn(options: Parameters<typeof rig>[0]) {
+  const r = await rig({ ...options, safeguards: true });
+  try {
+    // Turned to the conversation's provider: not a Claude provider, so the review answers
+    // first, before any classifier request of this session is sent.
+    const text = await r.send(turn());
+    assert.ok(text.includes("safeguard_results"), "the routed turn is stamped");
+    // Every request the router answers goes through its append writer; wait for it so the lists below
+    // are complete (a reply can reach the client before its log row lands).
+    await flushAppendWriters();
+    r.reviews.length = 0;
+    r.turns.length = 0;
+    r.originBodies.length = 0;
+    r.originCalls.length = 0;
+    const ask = (extra: Record<string, unknown> = {}) => ({ model: "claude-sonnet-5", stream: false, max_tokens: 8192, system: "You are a security monitor for autonomous AI coding agents.", messages: [{ role: "user", content: "check this action" }], ...extra });
+    const order: string[] = [];
+    const sendAsk = async (extra: Record<string, unknown>, session: string) => {
+      const before = r.turns.length;
+      await r.send(ask(extra), undefined, session);
+      // A reply can leave the proxy before its bookkeeping lands; a short settle decides by what
+      // actually reached the backend in the window the request took.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      order.push(`${extra.max_tokens === 64 ? "stage1" : "rest"}@${session}:${r.turns.slice(before).map((call) => call.model).join(",") || "-"}`);
+    };
+    await sendAsk({}, "main");
+    await sendAsk({ max_tokens: 64, stop_sequences: ["</block>"] }, "main");
+    await sendAsk({}, "fresh-session");
+    await flushAppendWriters();
+    return { stamped: text.includes("safeguard_results"), forwardsHint: r.turns.some((call) => "clauderipple_follow" in call), order, reviews: r.reviews.filter((call) => call.stage === 1 || call.model === "judge2").map((call) => String(call.model)) };
+  } finally { await r.stop(); }
+}
+const turn = (extra: Record<string, unknown> = {}) => ({ model: "claude-opus-5-5", max_tokens: 1000, stream: true, safeguards: ASK, messages: [{ role: "user", content: "list files" }], tools: [{ name: "Bash", input_schema: { type: "object" } }], ...extra });
 
 /** The `safeguard_results` a response carries, from either wire. */
 function resultsIn(response: string): unknown {
@@ -293,6 +334,36 @@ test("autoModeSafeguards must be a boolean", () => {
 });
 
 // ---- where each stage goes ---------------------------------------------------------------------
+
+// A classifier request's own routing, through the proxy: a row set to "follow" sends it where this
+// session's latest model turn went, with the CLI classifier's own model and effort untouched when it
+// was never given one. A session with no model turn yet is ordinary routing, as without the setting.
+test("a follow row routes the CLI's classifier request to the session's model, and never forwards the hint", async () => {
+  const r = await rig({ safeguards: true, classifierRaw: true, classifier: { follow: true } });
+  const classify = (session: string) => JSON.stringify({
+    model: "claude-sonnet-5", max_tokens: 8192, stream: false, system: "You are a security monitor for autonomous AI coding agents.",
+    messages: [{ role: "user", content: "check this action" }],
+  }).replace('"stream":false', '"stream":false') + "|" + session;
+  try {
+    // The session's own model turn: routed to "local"/"worker".
+    const first = await r.send(turn(), undefined, "main");
+    assert.ok(first.includes("safeguard_results"), "the routed turn is stamped");
+    r.turns.length = 0;
+    const raw = classify("main");
+    const [body, session] = [raw.slice(0, raw.lastIndexOf("|")), raw.slice(raw.lastIndexOf("|") + 1)];
+    await r.send(JSON.parse(body) as Record<string, unknown>, undefined, session);
+    assert.equal(r.turns.length, 1, "the classifier went to the conversation's provider");
+    assert.equal(r.turns[0]!.model, "worker", "on the conversation's model");
+    assert.equal("clauderipple_follow" in r.turns[0]!, false, "the hint is stripped before the classifier leaves");
+    assert.equal(r.originBodies.length, 0, "nothing went to Anthropic");
+    assert.equal(r.originCalls.length, 0);
+
+    // A session nothing is known about: the CLI's own request passes through as it would without the setting.
+    await r.send(JSON.parse(body) as Record<string, unknown>, undefined, "unknown-session");
+    assert.equal(r.originBodies.length, 1, "ordinary routing");
+    assert.equal(r.originBodies[0]!.model, "claude-sonnet-5");
+  } finally { await r.stop(); }
+});
 
 test("each stage goes to its own row, and a blank row follows the rule for Claude Code's default", async () => {
   // Two rows, two models.
@@ -531,4 +602,86 @@ test("a streamed answer whose provider declared a content-length is rewritten wi
     assert.ok(text.includes("message_stop"), "the stream still ends");
     assert.deepEqual(r.reviews, [{ stage: 1, model: "judge" }]);
   } finally { await r.stop(); }
+});
+
+test("classifier requests follow the session's own model, and an unknown session passes through", async () => {
+  // A classifier row set to "follow" sends the CLI's classifier requests where this session's latest
+  // model turn went (here: "worker" on the routed provider), and the proxy's own hint for it is never
+  // forwarded. A session nothing is known about is left on ordinary routing, as without the setting.
+  // Both rows follow, written beside an old target as a hand-edited config could hold it.
+  const both = await classifyAfterTurn({ classifierRaw: true, classifier: { provider: "elsewhere", model: "nowhere", follow: true } });
+  assert.deepEqual(both.order, ["rest@main:worker", "stage1@main:worker", "rest@fresh-session:-"], "both stages follow; an unknown session passes through");
+  assert.equal(both.forwardsHint, false, "the proxy's hint is stripped before a followed classifier request leaves");
+
+  // Only the first stage follows; the rest stays pinned to a Messages provider's judge, so it still
+  // answers as a review call rather than reaching the backend as a turn.
+  const half = await classifyAfterTurn({ judgeAlso: "judge", classifier: { provider: "local", model: "judge", stage1: "follow" } });
+  assert.deepEqual(half.order, ["rest@main:-", "stage1@main:worker", "rest@fresh-session:-"], "first stage follows, the rest stays pinned");
+});
+
+const classifierAsk = (extra: Record<string, unknown> = {}) => ({ model: "claude-sonnet-5", stream: false, max_tokens: 8192, system: "You are a security monitor for autonomous AI coding agents.", messages: [{ role: "user", content: "check this action" }], ...extra });
+const followRoutes: Config["routes"] = { "claude-haiku-4-5": { provider: "local", model: "side" }, "claude-sonnet-4-6": { provider: "local", model: "sub" } };
+/** Where one classifier request of session "main" went: a routed model, or "native" for Anthropic. */
+async function classified(r: Awaited<ReturnType<typeof rig>>, extra: Record<string, unknown> = {}): Promise<string> {
+  await flushAppendWriters();
+  const turns = r.turns.length;
+  const native = r.originBodies.length;
+  await r.send(classifierAsk(extra), undefined, "main");
+  return r.turns.length > turns ? String(r.turns.at(-1)!.model) : r.originBodies.length > native ? "native" : "-";
+}
+
+test("a follow row follows the main conversation, not a side request or a subagent", async () => {
+  const r = await rig({ classifierRaw: true, classifier: { follow: true }, routes: followRoutes });
+  try {
+    await r.send(turn());
+    await r.send(turn({ model: "claude-haiku-4-5", tools: undefined }));
+    assert.equal(await classified(r), "worker", "a side request with no tools is not the conversation");
+    await r.send(turn({ model: "claude-haiku-4-5" }), undefined, "main", "x-claude-code-request-class: auxiliary\r\n");
+    assert.equal(await classified(r), "worker", "nor is one the CLI calls auxiliary");
+    await r.send(turn({ model: "claude-sonnet-4-6" }), undefined, "main", "x-claude-code-agent-id: a1\r\n");
+    assert.equal(await classified(r), "worker", "nor is a subagent's turn");
+    await r.send(turn({ model: "claude-sonnet-4-6" }));
+    assert.equal(await classified(r), "sub", "switching the conversation's model moves it");
+  } finally { await r.stop(); }
+});
+
+test("a conversation that went back to an unrouted Claude model is no longer followed to the old provider", async () => {
+  const r = await rig({ classifierRaw: true, classifier: { follow: true } });
+  try {
+    await r.send(turn());
+    assert.equal(await classified(r), "worker");
+    await r.send(turn({ model: "claude-opus-4-8" }));
+    assert.equal(await classified(r), "native");
+  } finally { await r.stop(); }
+});
+
+test("an action review follows the model of the turn it reviews, a subagent's included", async () => {
+  const r = await rig({ safeguards: true, classifierRaw: true, classifier: { follow: true }, routes: followRoutes });
+  try {
+    await r.send(turn());
+    await flushAppendWriters();
+    r.turns.length = 0;
+    await r.send(turn({ model: "claude-sonnet-4-6" }), undefined, "main", "x-claude-code-agent-id: a1\r\n");
+    assert.deepEqual([...new Set(r.turns.map((call) => call.model))], ["sub"]);
+  } finally { await r.stop(); }
+});
+
+test("a followed model that refuses the second check does only the first", async () => {
+  const r = await rig({
+    safeguards: true, stage1Flags: true, classifierRaw: true,
+    classifier: { follow: true, stage1: { provider: "local", model: "judge1" } },
+    routes: { "claude-opus-5-5": { provider: "local", model: "claude-opus-5-5" }, "claude-sonnet-5": { provider: "local", model: "judge2" } },
+  });
+  try {
+    await r.send(turn());
+    await flushAppendWriters();
+    assert.deepEqual(r.reviews.map((call) => `${call.stage}:${call.model}`), ["1:judge1", "2:judge2"], "the second review went to the default");
+  } finally { await r.stop(); }
+  const cli = await rig({ classifierRaw: true, classifier: { follow: true }, routes: { "claude-opus-5-5": { provider: "local", model: "claude-opus-5-5" } } });
+  try {
+    await cli.send(turn());
+    assert.equal(await classified(cli, { max_tokens: 64, stop_sequences: ["</block>"] }), "claude-opus-5-5", "the first stage follows");
+    assert.equal(await classified(cli), "native", "the second goes where Claude Code's default would");
+    assert.equal("clauderipple_follow" in cli.originBodies.at(-1)!, false, "and without the hint");
+  } finally { await cli.stop(); }
 });

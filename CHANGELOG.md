@@ -2,7 +2,25 @@
 
 ## Unreleased
 
+### Fixed
+
+- **A model compacts at the window the dashboard shows.** Claude Code reads a model's window under
+  its own name for it (`cursor/claude-sonnet-5-6@1m` is read as `claude-sonnet-5`, `zcode/GLM-5.3`
+  as `zcode/glm-5.3`), and the router only knew the full id: a `claude-sonnet-5` value in
+  settings.json cut a 1M model to 500k while the dashboard said 1M. The router now follows the same
+  naming when it computes a window, sends bootstrap windows under the lowercased name too, writes
+  ids that share a name the smallest of their windows, and names on the ClaudeRipple mod page which
+  entry overrides which models, with a button that removes just that entry. A native Claude model
+  and a routed model sharing its name still share one value: Claude Code keeps only one.
+
 ### Added
+
+- **The classifier can follow the conversation's model.** Each row of the Auto mode classifier
+  (Clients page) now offers “Follow the conversation's model”. The CLI's classifier requests go where
+  the session's latest main-conversation turn went (subagents and side requests do not move it), and
+  the review (`autoModeSafeguards`) goes to the model of the turn under review. A second check never
+  goes to a model that refuses it (Sonnet 5.5, Opus 5.5, Opus 5). A session with no known turn yet
+  (another session, or the first request after a restart) keeps the CLI's default routing.
 
 - **A provider can name the model its connection test calls (`probeModel`).** Absent, the test takes
   the first saved model, so a gateway whose first model is slow to answer (magpie's Cursor models)
@@ -10,6 +28,20 @@
   routing never does.
 
 ### Changed
+
+- **Claude Code lists each routed model by its full id and supplier.** The model list it reads
+  (`additional_model_options`) and the desktop model picker now show `cursor/auto-smart · magpie`
+  instead of the provider's friendly name (`Auto`), with an agent file's `@effort` kept as a trailing
+  `· high`. A first-party Claude model keeps its bare id. Routing still uses the real id.
+
+- **Model pickers and dropdowns show the model's real id.** The provider form's checklist, the
+  provider's Models tab and the dashboard's dropdowns (classifier, compaction, mapping, web search,
+  picker order) now read the id the gateway gives (for example
+  `deepseek-ai/deepseek-v4.1-flash-1017`, unchanged) instead of a friendly name; where models of
+  several providers meet, the supplier is named with them.
+
+- **A provider form lists all of its models.** The checklist drew at most 36 and left the rest to the
+  search box; it now draws every one, the ticked ones first. The search box still filters.
 
 - **The Auto mode classifier texts are accurate about what is checked and where it is sent.** Not every
   action is checked (reads and most edits inside the project run without one); the two model rows apply

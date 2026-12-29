@@ -11,12 +11,13 @@ import { DEFAULTS, validate, type Config } from "../src/config.ts";
 const uiDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../ui");
 
 type Target = { provider: string; model: string; effort?: string };
-type Rows = { first: Target | null; rest: Target | null };
+type Row = Target | "follow" | null;
+type Rows = { first: Row; rest: Row };
 type Setting = NonNullable<Config["autoModeClassifier"]>;
 
 type Translation = {
   classifierRowsOf: (settings: unknown) => Rows;
-  classifierSettingOf: (first: Target | null, rest: Target | null) => Setting | undefined;
+  classifierSettingOf: (first: Row, rest: Row) => Setting | undefined;
   classifierNames: (settings: unknown, provider: string) => boolean;
   classifierWithout: (settings: unknown, provider: string) => Setting | undefined;
 };
@@ -50,16 +51,24 @@ test("the classifier rows read every way the config can say them", () => {
   assert.deepEqual(classifierRowsOf({ ...luna, stage1: sonnet }), { first: sonnet, rest: luna });
   assert.deepEqual(classifierRowsOf({ ...luna, stage1: "native" }), { first: null, rest: luna });
   assert.deepEqual(classifierRowsOf({ stage1: haiku }), { first: haiku, rest: null });
+  assert.deepEqual(classifierRowsOf({ follow: true }), { first: "follow", rest: "follow" }, "a follow setting shows on both rows");
+  assert.deepEqual(classifierRowsOf({ follow: true, stage1: "native" }), { first: null, rest: "follow" });
+  assert.deepEqual(classifierRowsOf({ ...luna, stage1: "follow" }), { first: "follow", rest: luna });
 });
 
 test("whatever two rows the person picks save as a setting the router accepts, and read back the same", () => {
   const { classifierRowsOf, classifierSettingOf } = loadTranslation();
-  const picks: [string, Target | null, Target | null][] = [
+  const picks: [string, Row, Row][] = [
     ["both on one model", haiku, haiku],
     ["a fast first stage and a GPT second", sonnet, luna],
     ["the first stage alone", haiku, null],
     ["the second stage alone", null, luna],
     ["one model, two efforts", { ...luna, effort: "low" }, luna],
+    ["both follow the conversation model", "follow", "follow"],
+    ["the rest follows", null, "follow"],
+    ["a pinned first stage, the rest follows", sonnet, "follow"],
+    ["the first stage follows", "follow", luna],
+    ["only the first stage follows", "follow", null],
   ];
   for (const [name, first, rest] of picks) {
     const setting = classifierSettingOf(first, rest)!;
@@ -68,6 +77,9 @@ test("whatever two rows the person picks save as a setting the router accepts, a
   }
   assert.deepEqual(classifierSettingOf(haiku, haiku), haiku, "one model for both is written without stage1");
   assert.equal(classifierSettingOf(null, null), undefined, "both left to Claude Code removes the field");
+  assert.deepEqual(classifierSettingOf("follow", "follow"), { follow: true }, "follow on both rows is written once");
+  assert.deepEqual(classifierSettingOf(null, "follow"), { follow: true, stage1: "native" }, "native is kept when named");
+  assert.deepEqual(classifierSettingOf("follow", luna), { ...luna, stage1: "follow" });
 });
 
 test("removing a provider clears each stage that named it and keeps the other", () => {
@@ -278,6 +290,7 @@ function loadFollows(): Page {
     const cell = (label, value, sub) => el("div", {}, [label, value, ...(Array.isArray(sub) ? sub : [sub])].filter(Boolean));
     const section = (title, rows, footer, action) => el("section", {}, [title, ...rows, footer, action].filter(Boolean));
     const modelEffortTag = () => "";
+    const providerDisplayName = (name, provider) => (provider && provider.label) || name;
     const modelWindowNote = () => "";
     const openProviderForm = () => {};
     const claudeModels = [{ id: "claude-sonnet-5", name: "Sonnet 5" }];

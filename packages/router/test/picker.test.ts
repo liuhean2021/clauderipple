@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { injectPickerModels, isBootstrapPath } from "../src/picker.ts";
+import { chatPickerModels, injectPickerModels, isBootstrapPath } from "../src/picker.ts";
 
 const bootstrap = () => ({
   account: { uuid: "x" },
@@ -147,4 +147,37 @@ test("#207: targetModelWindow takes the exact dated revision and a bare picker w
   assert.equal(targetModelWindow(cfg, "gateway", "m-20251001"), 128000, "the exact revision, not the first undated match");
   assert.equal(targetModelWindow(cfg, "gateway", "m-20250901"), 32000);
   assert.equal(targetModelWindow(cfg, "gateway", "wide"), 128000, "the bare picker entry routes to `small`, so it does not speak for `wide`");
+});
+
+// 2026-12-29: Claude Code (its own list and the desktop picker alike) shows each routed model by its
+// full id and the supplier that carries it, so the same model on two providers no longer reads alike.
+test("a routed model is listed by its full id and supplier, an effort suffix after them", async () => {
+  const { DEFAULTS } = await import("../src/config.ts");
+  const cfg = {
+    ...DEFAULTS,
+    providers: {
+      magpie: { type: "anthropic-compatible" as const, url: "http://127.0.0.1:3425", models: [{ id: "cursor/auto-smart" }, { id: "deepseek/deepseek-flash[1M]" }] },
+      "deepseek-official": { type: "openai-compatible" as const, url: "https://example.test/v1", label: "DeepSeek 官方", models: [{ id: "deepseek-chat" }] },
+      "claude-anthropic": { type: "anthropic" as const, auth: "claude-code" as const, label: "Claude (Anthropic)" },
+      zcode: { type: "openai-compatible" as const, url: "https://example.test/v1", label: "" },
+    },
+    cli: { extraModels: [
+      { model: "cursor/auto-smart", name: "Auto" },
+      { model: "deepseek/deepseek-flash[1M]", name: "DeepSeek V4.1 Flash [1M]" },
+      { model: "deepseek-chat", name: "DeepSeek 聊天" },
+      { model: "zcode/GLM-5.4", name: "GLM-5.4" },
+      { model: "gpt-5.6-terra@high", name: "GPT-5.6 Terra" },
+      { model: "claude-opus-5-5", name: "Claude Opus 5.5" },
+    ] },
+    routes: {},
+    direct: [] as { prefix: string; provider: string }[],
+    aliases: {},
+  } as unknown as import("../src/config.ts").Config;
+  const labels = Object.fromEntries(chatPickerModels(cfg).map((entry) => [entry.model, entry.name]));
+  assert.equal(labels["cursor/auto-smart"], "cursor/auto-smart · magpie");
+  assert.equal(labels["deepseek/deepseek-flash[1M]"], "deepseek/deepseek-flash[1M] · magpie", "a qualified id names its provider key, not the vendor prefix");
+  assert.equal(labels["deepseek-chat"], "deepseek-chat · DeepSeek 官方", "the provider's own label when it has one");
+  assert.equal(labels["zcode/GLM-5.4"], "zcode/GLM-5.4 · zcode", "a blank label leaves the key");
+  assert.equal(labels["gpt-5.6-terra@high"], "gpt-5.6-terra · high", "an id no provider declares keeps its bare base and effort");
+  assert.equal(labels["claude-opus-5-5"], "claude-opus-5-5", "a first-party Claude model keeps its id alone");
 });

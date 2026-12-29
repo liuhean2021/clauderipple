@@ -65,7 +65,7 @@ for (const [label, fields, expected] of [
   ["unknown search provider", { webSearch: { provider: "missing", model: "chat-model" } }, 'webSearch: unknown provider "missing"'],
   ["null classifier", { autoModeClassifier: null }, "autoModeClassifier must be an object"],
   ["string classifier", { autoModeClassifier: "chat" }, "autoModeClassifier must be an object"],
-  ["invalid first stage", { autoModeClassifier: { stage1: null } }, 'autoModeClassifier.stage1 must be an object or "native"'],
+  ["invalid first stage", { autoModeClassifier: { stage1: null } }, 'autoModeClassifier.stage1 must be an object, "native" or "follow"'],
   ["missing main provider", { autoModeClassifier: { model: "chat-model" } }, "autoModeClassifier: unknown provider"],
   ["unknown first-stage provider", { autoModeClassifier: { stage1: { provider: "missing", model: "chat-model" } } }, "autoModeClassifier.stage1: unknown provider"],
 ] as const) {
@@ -198,8 +198,10 @@ test("validate checks the Auto mode classifier's first-stage target like the mai
   assert.deepEqual(errors({ provider: "missing", model: "claude-sonnet-5-5" }), ["autoModeClassifier.stage1: unknown provider"]);
   assert.deepEqual(errors({ provider: "cls", model: " " }), ["autoModeClassifier.stage1: missing model"]);
   assert.deepEqual(errors({ provider: "cls", model: "claude-sonnet-5-5", effort: 3 }), ["autoModeClassifier.stage1: effort must be a string"]);
-  assert.deepEqual(errors("claude-sonnet-5-5"), [`autoModeClassifier.stage1 must be an object or "native"`]);
+  assert.deepEqual(errors("claude-sonnet-5-5"), [`autoModeClassifier.stage1 must be an object, "native" or "follow"`]);
   assert.deepEqual(errors("native"), []);
+  assert.deepEqual(errors("follow"), [], "the first stage follows the conversation model");
+  assert.deepEqual(errors("nativ"), [`autoModeClassifier.stage1 must be an object, "native" or "follow"`]);
   const ingressOnly = { ...providers, cls: { type: "anthropic" as const, auth: "claude-code" as const } };
   assert.deepEqual(validate({ ...DEFAULTS, providers: ingressOnly, autoModeClassifier: { ...main, stage1: { provider: "cls", model: "claude-sonnet-5-5" } } }), ["autoModeClassifier.stage1: provider is ingress-only"]);
 });
@@ -212,6 +214,13 @@ test("validate lets either side of the Auto mode classifier stay on ordinary rou
   assert.deepEqual(check({}), ["autoModeClassifier names no target"]);
   assert.deepEqual(check({ stage1: "native" }), ["autoModeClassifier names no target"]);
   assert.deepEqual(check({ effort: "high", stage1: "native" }), ["autoModeClassifier: unknown provider", "autoModeClassifier: missing model"], "a half-written main target is an error, not a skip");
+  assert.deepEqual(check({ follow: true }), [], "both stages follow the conversation model");
+  assert.deepEqual(check({ follow: true, stage1: "follow" }), [], "written out the long way");
+  assert.deepEqual(check({ follow: true, stage1: "native" }), [], "first stage native, rest follows");
+  assert.deepEqual(check({ provider: "p", model: "gpt-6-luna", stage1: "follow" }), [], "first stage follows, rest pinned");
+  assert.deepEqual(check({ provider: "p", model: "gpt-6-luna", follow: true }), ["autoModeClassifier: follow cannot be combined with a target"]);
+  assert.deepEqual(check({ follow: "yes" }), ["autoModeClassifier.follow must be true or false", "autoModeClassifier names no target"]);
+  assert.deepEqual(check({ follow: false }), ["autoModeClassifier names no target"]);
 });
 
 test("validate accepts a web search backend and rejects an unusable one", () => {

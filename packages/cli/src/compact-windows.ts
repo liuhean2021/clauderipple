@@ -1,6 +1,7 @@
 // Per-model compaction settings share settings.json's lock and installation ownership store.
 import fs from "node:fs";
 import { withFileLock, writeJsonAtomic } from "../../router/src/locked-file.ts";
+import { cliModelKey } from "../../router/src/cli-model-key.ts";
 import { claimsOf, ownerHomeKey, ownersPath, readOwners, setClaims, type OwnerStore } from "./owners.ts";
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -25,11 +26,23 @@ function managed(store: OwnerStore, id: string, value: unknown): boolean {
   return Object.values(store.homes).some(claim => claim.compactWindows?.[id] === value && value !== undefined);
 }
 
-/** Generated values are not user preferences: otherwise lowering then raising the global sticks. */
+/** The `modelSettings` entry Claude Code reads for `id`: the one under its own name for it, else the first in the file that gets the same name. */
+export function compactEntryKey(id: string, settings: Record<string, unknown>): string | undefined {
+  const models = object(settings.modelSettings) ? settings.modelSettings : {};
+  const has = (key: string): boolean => entry(settings, key).autoCompactWindow !== undefined;
+  const name = cliModelKey(id);
+  return has(name) ? name : Object.keys(models).find(key => cliModelKey(key) === name && has(key));
+}
+
+/**
+ * The window Claude Code compacts `id` at. The value generated for this id is not a user preference
+ * (otherwise lowering then raising the global sticks); one generated for another spelling still governs it.
+ */
 export function effectiveCompactWindow(id: string, capacity: number | null, settings: Record<string, unknown>, store: OwnerStore): number | null {
   if (capacity === null) return null;
-  const value = entry(settings, id).autoCompactWindow;
-  const own = managed(store, id, value) ? null : tokens(value);
+  const key = compactEntryKey(id, settings);
+  const value = key === undefined ? undefined : entry(settings, key).autoCompactWindow;
+  const own = key === id && managed(store, id, value) ? null : tokens(value);
   return Math.min(capacity, own ?? tokens(settings.autoCompactWindow) ?? capacity);
 }
 
@@ -43,6 +56,9 @@ export function reconcileCompactWindows(file: string, home: string, windows: Rec
   const models = { ...(object(settings.modelSettings) ? settings.modelSettings : {}) };
   const nextClaims: Record<string, number> = {};
   const ids = new Set([...Object.keys(mine.compactWindows ?? {}), ...Object.keys(windows)]);
+  // Ids Claude Code gives one name share whichever entry comes first, so none may exceed the smallest of them.
+  const shared = new Map<string, number>();
+  for (const [id, capacity] of Object.entries(windows)) shared.set(cliModelKey(id), Math.min(capacity, shared.get(cliModelKey(id)) ?? capacity));
   for (const id of ids) {
     const current = entry(settings, id);
     const value = current.autoCompactWindow;
@@ -51,8 +67,9 @@ export function reconcileCompactWindows(file: string, home: string, windows: Rec
     // Another installation or a hand edit wins. Do not adopt even an identical hand-written value.
     if (elsewhere || value !== undefined && !ours) continue;
     if (models[id] !== undefined && !object(models[id])) continue;
-    const capacity = windows[id];
-    const window = capacity === undefined ? null : effectiveCompactWindow(id, capacity, settings, record.store);
+    const capacity = windows[id] === undefined ? undefined : shared.get(cliModelKey(id));
+    // What is written under an id never copies a value kept under another name, which Claude Code reads anyway.
+    const window = capacity === undefined ? null : Math.min(capacity, tokens(settings.autoCompactWindow) ?? capacity);
     // Claude Code ignores values outside 100K–1M; such a model keeps Claude Code's own default
     // rather than stopping every other model's entry from being written.
     if (window !== null && window >= 100_000 && window <= 1_000_000) {

@@ -363,6 +363,30 @@ the quick target.
 | `{provider, model, effort, stage1: {…}}` | `stage1` | the top-level target |
 | `{stage1: {…}}` | `stage1` | ordinary routing |
 | `{provider, model, effort, stage1: "native"}` | ordinary routing | the top-level target |
+| `{follow: true}` (also `{follow: true, stage1: "follow"}`) | follow | follow |
+| `{follow: true, stage1: {…}}` or `{follow: true, stage1: "native"}` | first stage's setting | follow |
+| `{provider, model, effort, stage1: "follow"}` | follow | the top-level target |
+| `{stage1: "follow"}` | follow | ordinary routing |
+
+`follow` (2026-12-29) is not a fixed model. For the CLI's classifier requests the proxy keeps the
+destination of the latest **main-conversation** turn of each Claude Code session, as
+`{provider: null | name, model, effort?}`, with `provider: null` when an Anthropic-type provider
+answered; the map holds at most 2,000 sessions and is never persisted. A subagent's turn, and a side
+request (the CLI's request class is not `main`, or without a class it offers no tools over a single
+message), leave it alone: classification requests carry no `x-claude-code-agent-id`, so they can only
+go with the conversation. A main turn that nothing routes drops the session's entry, so a
+conversation back on a native model is not followed to the earlier provider. The proxy puts the
+destination on its in-memory copy of a classifier request as `clauderipple_follow` and deletes it as
+soon as `decide` has read it. A third-party destination sends the classifier there with its model and
+effort; a Claude conversation (`provider: null`) goes to the Claude account pool when one is on and
+otherwise keeps ordinary routing, as does a session with no known turn (fresh, or after a restart).
+Each stage follows independently. The `autoModeSafeguards` review does not use the map: it follows
+the destination of **the turn under review**, a subagent's own for its turns. Neither takes a second
+check to a model that refuses it (Sonnet 5.5, Opus 5.5, Opus 5: `refusesSecondCheck`), since the
+engine turns that refusal into a block; that stage goes by the default rule instead. A side left
+blank or `native` keeps its existing default. A setting combines `follow` with a provider/model only
+as `follow: true, stage1: <target>`; `follow` plus top-level `provider` is a config error, and
+`follow` must be a boolean.
 
 Ordinary routing is what the request gets without the setting: passthrough, or a
 slot route for its model. A setting that leaves both sides to it is a config error,
@@ -1102,6 +1126,20 @@ must preserve **Data: Artificial Analysis (artificialanalysis.ai)** attribution.
     `/context` breakdown's `rawMaxTokens` always wins as the running CLI's actual value.
     Higher-priority project/local/managed/command-line settings are outside this user-file
     policy; an already-running CLI may retain its own window until it reloads settings.
+    **The name Claude Code looks a window up under (measured 2026-12-29, CLI 2.1.345, `/context`
+    in an isolated `CLAUDE_CONFIG_DIR`, a distinct window per candidate key).** The id is lowercased
+    and `[1m]` dropped. An id containing a released Claude name is read as that name
+    (`cursor/claude-opus-5-6@1m` → `claude-opus-5`, `…claude-opus-5.5` → `claude-opus-5-5`); an id
+    that *ends* in an unreleased minor version, a date or `-v1` allowed, keeps its own
+    (`x/claude-opus-5-6`). In `modelSettings` the entry under that name wins; otherwise the first
+    entry in file order, with a window, whose key gets the same name, even over an exact id. The
+    global `autoCompactWindow` still beats bootstrap data, and a per-model entry beats both.
+    `router/src/cli-model-key.ts` is that rule and `compactEntryKey` the lookup; ids sharing a name
+    are written the smallest of their windows, and bootstrap windows are repeated under the name
+    except a native Claude one. **Limit:** a routed model and the native model of the same name
+    share one value; an entry under either spelling moves both (writing a native entry to protect
+    the native model would override the routed one). The list of names is fixed in the code: a CLI
+    release that adds a model needs it added. Tests: `router/test/cli-model-key.test.ts`.
     Tests: `router/test/context-windows.test.ts`, `chatgpt-windows-api.test.ts`,
     `remote/test/compact-windows.test.ts`, `test/mod/session.test.ts`.
   - Model self-introduction is not evidence of routing. Verify by upstream

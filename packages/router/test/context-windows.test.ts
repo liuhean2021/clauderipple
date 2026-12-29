@@ -9,7 +9,7 @@ import { contextWindowSnapshot, routedCompactWindows, syncContextWindows } from 
 import { readCompactSettings, syncCompactWindows } from "../../cli/src/compact-windows.ts";
 import { claimsOf, readOwners } from "../../cli/src/owners.ts";
 import { removeProxyEnv } from "../../cli/src/settings.ts";
-import { readAutoCompactWindow, writeAutoCompactWindow } from "../src/mod-settings.ts";
+import { clearCompactOverrides, readAutoCompactWindow, readCompactOverrides, writeAutoCompactWindow } from "../src/mod-settings.ts";
 import { startAdmin } from "../src/admin.ts";
 import { Logger } from "../src/log.ts";
 import { RequestLog } from "../src/requestlog.ts";
@@ -165,4 +165,46 @@ test("a hand-written per-model value on a native Claude model is the compaction 
   const snapshot = contextWindowSnapshot(f.cfg, [{ id: "claude-opus-5-5", contextWindow: 1000000 }, { id: "claude-sonnet-5", contextWindow: 1000000 }], []);
   assert.equal(snapshot.resolvedWindows["claude-opus-5-5"]?.compactWindow, 400000);
   assert.equal(snapshot.resolvedWindows["claude-sonnet-5"]?.compactWindow, 500000, "no per-model value: the global one");
+});
+
+function claudeNamed(t: { after(fn: () => void): void }) {
+  const f = fixture(t);
+  f.cfg.providers = { magpie: { type: "openai-compatible", url: "https://example.test", models: [
+    { id: "cursor/claude-sonnet-5-6@1m", contextWindow: 1000000 }, { id: "zcode/GLM-5.3", contextWindow: 500000 } ] } };
+  f.cfg.routes = {};
+  f.cfg.cli = { extraModels: [{ model: "cursor/claude-sonnet-5-6@1m", name: "Sonnet" }, { model: "zcode/GLM-5.3", name: "GLM" }] };
+  return f;
+}
+
+test("a value under Claude Code's own name for a model is the window it compacts at", t => {
+  const f = claudeNamed(t);
+  const id = "cursor/claude-sonnet-5-6@1m";
+  f.save({ modelSettings: { "claude-sonnet-5": { autoCompactWindow: 500000 } } });
+  syncContextWindows(f.cfg, [], f.home);
+  assert.equal(f.models()?.[id]?.autoCompactWindow, 1000000);
+  assert.equal(contextWindowSnapshot(f.cfg, [], []).resolvedWindows[id]?.compactWindow, 500000);
+  assert.deepEqual(readCompactOverrides(), [{ model: "claude-sonnet-5", value: 500000, applies: [id] }]);
+  assert.deepEqual(clearCompactOverrides([{ model: "claude-sonnet-5", value: 500000 }]), ["claude-sonnet-5"]);
+  assert.equal(contextWindowSnapshot(f.cfg, [], []).resolvedWindows[id]?.compactWindow, 1000000);
+  assert.deepEqual(readCompactOverrides(), []);
+});
+
+test("bootstrap windows are also sent under the lowercased name, never under a native Claude one", t => {
+  const f = claudeNamed(t);
+  const acw = (JSON.parse(injectBootstrap(Buffer.from("{}"), f.cfg, []).toString()) as { auto_compact_windows: Record<string, number> }).auto_compact_windows;
+  assert.equal(acw["zcode/glm-5.3"], 500000);
+  assert.equal(acw["claude-sonnet-5"], undefined);
+});
+
+test("spellings sharing one name read the first entry in the file, so they are all written the smallest window", t => {
+  const f = claudeNamed(t);
+  const big = "cursor/claude-opus-5-0", small = "other/claude-opus-5-0";
+  f.cfg.providers = { magpie: { type: "openai-compatible", url: "https://example.test", models: [{ id: big, contextWindow: 1000000 }, { id: small, contextWindow: 200000 }] } };
+  f.cfg.cli = { extraModels: [{ model: big, name: "Big" }, { model: small, name: "Small" }] };
+  f.save({});
+  syncContextWindows(f.cfg, [], f.home);
+  assert.deepEqual([f.models()?.[big]?.autoCompactWindow, f.models()?.[small]?.autoCompactWindow], [200000, 200000]);
+  // A hand-written value earlier in the file governs every spelling, the exact id included.
+  f.save({ modelSettings: { "x/claude-opus-5-0": { autoCompactWindow: 150000 }, ...f.models() } });
+  assert.equal(contextWindowSnapshot(f.cfg, [], []).resolvedWindows[big]?.compactWindow, 150000);
 });
