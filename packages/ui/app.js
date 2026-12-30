@@ -6598,9 +6598,16 @@ function modSection(title, rows, footers, action) {
     ...(footers || []).filter(Boolean).map((footer) => typeof footer === "string" ? el("p", { class: "group-footer", text: footer }) : footer),
   ]);
 }
-function modCard(id, title, blurb, sections) {
+function modScope(kind) {
+  return el("span", { class: `mod-scope ${kind}`, text: t(kind === "mod" ? "mod.scopeMod" : "mod.scopeAlways") });
+}
+/** A row label with the badge saying whether the mod switch governs it. */
+function modScoped(key, kind) {
+  return el("span", { class: "cell-label" }, [t(key), modScope(kind)]);
+}
+function modCard(id, title, blurb, sections, scope) {
   return el("section", { class: "mod-card", "aria-labelledby": `mod-card-${id}` }, [
-    el("div", { class: "mod-card-head" }, [el("h2", { id: `mod-card-${id}`, text: title }), blurb ? el("p", { class: "hint", text: blurb }) : null]),
+    el("div", { class: "mod-card-head" }, [el("h2", { id: `mod-card-${id}`, text: title }), scope ? modScope(scope) : null, blurb ? el("p", { class: "hint", text: blurb }) : null]),
     ...sections.filter(Boolean),
   ]);
 }
@@ -6763,7 +6770,7 @@ function modEffortCard() {
     cell(t("mod.lean"), lean, modCap(t("mod.leanHint")), "wide"),
     cell(t("mod.floor"), modSelect("floor", efforts, s.floor, t("mod.floor"), (floor) => modPatch({ floor }), "narrow")),
     cell(t("mod.ceiling"), modSelect("ceiling", efforts, s.ceiling, t("mod.ceiling"), (ceiling) => modPatch({ ceiling }), "narrow"), inverted ? el("span", { class: "cell-sub warn-text", text: modCap(t("mod.floorWins")) }) : null),
-  ])]);
+  ])], "mod");
 }
 
 // ---- The four workers (docs/specs/2026-10-12-worker-tiers.md)
@@ -7308,7 +7315,7 @@ function modWorkersCard() {
       ]),
       s.activeMode ? modSection(null, [cell(t("mod.modeActive"), el("button", { type: "button", class: "btn secondary compact", "data-key": "mode-base-on", text: t("mod.modeUseBase"), onclick: () => modSetActive("") }))]) : null,
     ].filter(Boolean)),
-  ]);
+  ], "mod");
 }
 
 function modJudgeCard() {
@@ -7333,7 +7340,7 @@ function modJudgeCard() {
       ? modSelect("judge-model", models, s.judgeModel, t("mod.model"), (judgeModel) => modPatch({ judgeModel }))
       : el("span", { text: modCap(t("mod.noModels")) }), modCap(t("mod.haikuFallback"))));
   }
-  return modCard("judge", t("mod.judge"), t("mod.judgeBlurb"), [modSection(null, rows, footers)]);
+  return modCard("judge", t("mod.judge"), t("mod.judgeBlurb"), [modSection(null, rows, footers)], "mod");
 }
 
 function modCacheCard() {
@@ -7342,7 +7349,7 @@ function modCacheCard() {
     cell(t("mod.keepWarm"), modSwitch("keep-warm", s.keepWarm, t("mod.keepWarm"), (keepWarm) => modPatch({ keepWarm })), modCap(t("mod.keepWarmHint"))),
     cell(t("mod.for"), modSegmented("warm-hours", [1, 2, 4, 8].map((n) => ({ value: n, label: t("mod.hours", { n }) })), s.keepWarmHours, t("mod.for"), (n) => modPatch({ keepWarmHours: Number(n) })), modCap(t("mod.afterReply")), "wide"),
     cell(t("mod.chatsFrom"), modSegmented("warm-min", [10000, 30000, 60000, 100000].map((n) => ({ value: n, label: `${n / 1000}k` })), s.keepWarmMinTokens, t("mod.chatsFrom"), (n) => modPatch({ keepWarmMinTokens: Number(n) })), modCap(t("mod.tokens")), "wide"),
-  ], [t("mod.warmCost")])]);
+  ], [t("mod.warmCost")])], "mod");
 }
 
 /**
@@ -7379,7 +7386,7 @@ function modCompactChoices(s) {
   ]));
   const available = items.flatMap(item => item.group ? item.items : [item]).find(item => item.value !== s.compactModel && !choices.includes(item.value));
   const add = el("button", { type: "button", class: "btn secondary compact", "data-key": "compact-add", text: t("mod.modeAddModel"), ...(!available || choices.length >= 4 ? { disabled: "" } : {}), onclick: () => { if (available) modPatch({ compactModels: [...choices, available.value] }); } });
-  return cell(t("mod.compactChoices"), el("div", { class: "rung-list" }, [el("ol", {}, rows), add]), t("mod.compactChoicesHint"), "wide rung-row");
+  return cell(modScoped("mod.compactChoices", "mod"), el("div", { class: "rung-list" }, [el("ol", {}, rows), add]), t("mod.compactChoicesHint"), "wide rung-row");
 }
 
 function modCompactCard() {
@@ -7421,13 +7428,13 @@ function modCompactCard() {
     el("div", {}, [el("button", { type: "button", class: "btn secondary compact", "data-key": "compact-overrides-clear", text: t("mod.compactOverridesClear"), onclick: (event) => { event.currentTarget.disabled = true; void clearCompactOverrides(overrides.map((item) => ({ model: item.model, value: item.value }))); } })]),
   ] : [];
   return modCard("compact", t("mod.compaction"), t("mod.compactionBlurb"), [modSection(null, [
-    cell(t("mod.compactModel"), modSelect("compact-model", modCompactModelItems(), s.compactModel, t("mod.compactModel"), (compactModel) => modPatch({ compactModel })), null, "wide"),
+    cell(modScoped("mod.compactModel", "always"), modSelect("compact-model", modCompactModelItems(), s.compactModel, t("mod.compactModel"), (compactModel) => modPatch({ compactModel })), null, "wide"),
     modCompactChoices(s),
-    cell(t("mod.compactAt"), el("div", { class: "mode-until compact-at" }, [preset, custom]), [el("span", { class: outOfRange ? "cell-sub warn-text" : "cell-sub", text: hint }), ...shadowNotes, ...overrideNote], "wide"),
+    cell(modScoped("mod.compactAt", "always"), el("div", { class: "mode-until compact-at" }, [preset, custom]), [el("span", { class: outOfRange ? "cell-sub warn-text" : "cell-sub", text: hint }), ...shadowNotes, ...overrideNote], "wide"),
     // Claude Code's own `idleCompaction` follows this toggle alone. A chat whose keep-warm will hold its
     // cache skips the idle summary inside the mod, so the second caption says that, always (not only
     // while the global keep-warm is on: the flame switches it per chat).
-    cell(t("mod.idleCompact"), modSwitch("idle-compact", s.idleCompact, t("mod.idleCompact"), (idleCompact) => modPatch({ idleCompact })),
+    cell(modScoped("mod.idleCompact", "always"), modSwitch("idle-compact", s.idleCompact, t("mod.idleCompact"), (idleCompact) => modPatch({ idleCompact })),
       [modCap(t("mod.idleCompactHint")), modCap(t("mod.idleCompactKeepWarm"))]),
   ])]);
 }
@@ -7665,7 +7672,7 @@ function modLookCard() {
     ]),
     // Only while the band shows limits at all; switching them off keeps the stored choice for when they are back.
     (s.extras || []).includes("limits") ? modBandLimitsSection() : null,
-  ]);
+  ], "mod");
 }
 
 // ---- Logs ---------------------------------------------------------------------------
